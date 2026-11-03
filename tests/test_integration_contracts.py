@@ -27,7 +27,7 @@ import config
 import main
 from core.audio_service import AudioMetadata, FileFingerprint, WaveformResult
 from core.database import AudioFileRecord, DatabaseManager
-from core.search_engine import OptimizedAudioSearcher
+from core.ranking import KeywordIndex
 from models import schemas
 
 
@@ -768,14 +768,16 @@ class APIContractTests(unittest.IsolatedAsyncioTestCase):
 
 class SearchContractTests(unittest.TestCase):
     def test_user_tag_arrays_participate_in_keyword_search(self) -> None:
-        searcher = object.__new__(OptimizedAudioSearcher)
-        score, level = searcher._keyword_match_score(
-            "rain",
-            "neutral.wav",
-            {"metadata_tags": json.dumps(["rain", "weather"])},
-        )
-        self.assertGreater(score, 0.0)
-        self.assertIn(level, {"exact", "partial", "weak"})
+        index = KeywordIndex([{
+            "file_uuid": "one",
+            "path": "/sounds/neutral.wav",
+            "filename": "neutral.wav",
+            "duration": 1.0,
+            "sample_rate": 48000,
+            "channels": 2,
+            "tags": json.dumps(["rain", "weather"]),
+        }])
+        self.assertGreater(float(index.score("rain")[0]), 0.0)
 
 
 if __name__ == "__main__":

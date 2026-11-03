@@ -4,6 +4,12 @@ All notable changes to SoundBot are documented here. The format follows [Keep a 
 
 ## [Unreleased] / 未发布
 
+### Changed / 变更
+
+- Search ranking now weighs keywords 0.6 and semantics 0.4 (65% audio, 35% text metadata), matches whole words instead of substrings, and also reads folder names and normalizes similarity against the library; `threshold` is therefore on a new scale. / 搜索排序改为关键词 0.6、语义 0.4（音频占 65%、文本元数据占 35%），按整词而不是子串匹配，同时读取文件夹名，并按整个库对相似度做归一化；因此 `threshold` 的含义随之改变。
+- Keyword search now uses a word index kept in memory instead of re-reading and scanning every file for each query. / 关键词搜索改用常驻内存的词索引，不再为每次查询重新读取并扫描全部文件。
+- AI chat treats the model's keywords as alternative wordings: a file only has to match one. / AI 对话把模型给出的关键词当作几种说法，文件命中其中一种即可。
+
 ## [0.2.1-beta.3] - 2026-08-14 (Prerelease / 预发布)
 
 ### Added / 新增

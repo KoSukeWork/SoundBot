@@ -45,7 +45,7 @@ SoundBot 使用 Electron 提供桌面界面，以 FastAPI、SQLite、PyAV 和 Ch
 | 播放 | Chromium 可播放的格式直接使用 Electron Audio；不兼容的容器按需转成有指纹、受 LRU 限额管理的临时 WAV |
 | 数据与项目 | SQLite v3 是文件、波形和索引状态的唯一真相源；文件和索引按 `project_id` 隔离 |
 | 双索引 | 原始声音使用 CLAP 音频编码；文件名、逻辑目录、标签、UCS 分类与描述进入独立文本元数据索引 |
-| 搜索 | 音频 CLAP 0.55、文本元数据 0.30、关键词/UCS 0.15；不可用分支自动重新归一化 |
+| 搜索 | 关键词 0.6、语义 0.4（音频 CLAP 占 65%、文本元数据占 35%）；不可用分支自动重新归一化 |
 | 索引维护 | 提供状态、修复缺失项和完整重建；完整重建写入影子 collection，验证后才原子切换 |
 | AI 助手 | 支持本地或 OpenAI-compatible LLM；AI 不可用时直接用原始查询执行本地搜索 |
 | 隐私 | 无云端遥测；外部 LLM/Embedding 只有在用户主动配置后才会接收相关文本 |
@@ -147,13 +147,16 @@ SoundBot 不把普通文本 embedding 宣称为音频编码器：
 - 新 collection 固定使用 cosine metric，分数为 `similarity = 1 - distance`；旧平方 L2 collection 不会与新结果混用；
 - manifest 记录模型 ID、固定 revision、维度、预处理版本、引擎指纹、cosine metric、collection 名和 revision；指纹不匹配时拒绝复用旧向量。
 
-混合搜索的默认分支权重为：
+混合搜索的分数为：
 
 ```text
-最终分数 = 音频 CLAP × 0.55 + 文本元数据 × 0.30 + 关键词/UCS × 0.15
+最终分数 = 关键词 × 0.6 + 语义 × 0.4
+语义 = 1 - e^(-(z - 1) / 3)，z = 音频 CLAP z 分数 × 0.65 + 文本元数据 z 分数 × 0.35；z ≤ 1 时语义为 0
 ```
 
-如果 CLAP 模型或文本服务不可用，剩余分支会按比例重新归一化。搜索响应在结果 `metadata` 中返回 `audio_score`、`text_score`、`keyword_score` 和实际 `score_weights`，便于诊断排序来源。缓存键包含项目、查询、过滤、索引 revision、模型指纹和分页参数。
+关键词分是搜索词在文件名、标签、文件夹名中的命中比例，越少见的词权重越高；z 分数表示文件比整个库的平均水平更像多少。文件名包含所有搜索词的文件总排在只靠语义匹配的文件之前，同样命中的文件之间按语义排序。UCS 词表的扩展词权重较低（× 0.7），只作兜底。
+
+如果 CLAP 模型和文本服务都不可用，就只按关键词排序；只有一个可用时，语义分只看可用的那个。搜索响应在结果 `metadata` 中返回 `audio_score`、`text_score`、`keyword_score` 和实际 `score_weights`，便于诊断排序来源。缓存键包含项目、查询、过滤、索引 revision、模型指纹和分页参数。
 
 ### 修复缺失项与完整重建
 

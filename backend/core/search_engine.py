@@ -18,26 +18,23 @@
 优化后的语义搜索引擎
 
 特性：
-1. 三层搜索架构：精确关键词 -> 分词扩展 -> 语义搜索
-2. 查询缓存 - 缓存常用查询的 embedding 和结果
+1. 关键词 + 音频 + 文本元数据混合排序（权重与含义见 core.ranking）
+2. 查询缓存 - 缓存常用查询的结果
 3. 异步搜索 - 支持 WebSocket 进度推送
-4. 自适应评分 - 根据匹配类型自动调整分数
-5. 中文优化 - 支持中文分词和拼音匹配
+4. 中文优化 - 支持中文分词和 UCS 关键词扩展
 """
 
 import os
-import re
 import time
 import logging
 import asyncio
 import numpy as np
 import json
-from typing import List, Optional, Dict, Any, Tuple, Callable
+from typing import List, Optional, Dict, Any, Tuple, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
 import hashlib
 import threading
-from bisect import bisect_right
 from pathlib import Path
 
 import config
@@ -45,8 +42,20 @@ from core.embedder import (
     peek_embedder,
     get_embedder_fingerprint,
     get_text_embedding_config_fingerprint,
+    normalize_embedding,
 )
 from core.indexer import get_collection_revision, safe_project_chroma_path
+from core.ranking import (
+    EXPANSION_WEIGHT,
+    KeywordIndex,
+    QueryVariant,
+    combined_scores,
+    effective_weights,
+    has_content_words,
+    keyword_candidates,
+    semantic_scores,
+    z_scores,
+)
 from core.searcher import (
     SearchResult,
     AudioSearcher,
@@ -58,73 +67,51 @@ from core.searcher import (
 logger = logging.getLogger(__name__)
 
 
-def _searchable_tags(raw_metadata_tags: Any) -> List[Any]:
-    """Tag values that keyword matching compares against (JSON text or objects)."""
-    try:
-        metadata_tags = (
-            json.loads(raw_metadata_tags)
-            if isinstance(raw_metadata_tags, str) and raw_metadata_tags.strip()
-            else raw_metadata_tags
-        )
-    except (TypeError, json.JSONDecodeError):
-        metadata_tags = raw_metadata_tags
-    if isinstance(metadata_tags, dict):
-        return [*metadata_tags.keys(), *metadata_tags.values()]
-    if isinstance(metadata_tags, (list, tuple, set)):
-        return list(metadata_tags)
-    if metadata_tags:
-        return [metadata_tags]
-    return []
+# Files whose keyword match earns a semantic score. Vectors cost about 40 us per
+# file and index to fetch, which bounds the slowest search near 5 seconds.
+MAX_KEYWORD_CANDIDATES = 50_000
+# Nearest neighbours requested for each query variant from each vector index.
+MAX_NEAREST_CANDIDATES = 1000
+# Enough to place a query's mean and spread within 0.08 z of the true values at
+# 830k files; tested against the full library.
+LIBRARY_SAMPLE_SIZE = 20_000
+MIN_RANDOM_SAMPLE = 1000
+MAX_QUERY_VARIANTS = 12
+VECTOR_BATCH_SIZE = 5000
+
+# Tokenizing every filename takes seconds, so it happens once per file-list change.
+_keyword_indexes: Dict[str, Tuple[Tuple[int, ...], KeywordIndex]] = {}
+_keyword_index_lock = threading.Lock()
 
 
-class KeywordCandidates:
-    """Files a keyword term can match, found with C-level substring search.
+def _unit_vectors(embeddings: Any) -> np.ndarray:
+    vectors = np.asarray(embeddings, dtype=np.float32)
+    return vectors / np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-12)
 
-    _keyword_match_score scores a file above zero only when the lowercased term
-    or one of its tokens occurs in the file's lowercased filename, description,
-    folder, parsed name or tags. Scoring every file in Python took minutes per
-    search at 835k files; scoring just these candidates gives the same results.
-    """
 
-    def __init__(self, files: List[Dict[str, Any]]):
-        parts: List[str] = []
-        starts: List[int] = []
-        offset = 0
-        for metadata in files:
-            fields = [
-                str(metadata.get(key, "") or "").lower()
-                for key in ("filename", "name_description", "folder_path", "parsed_name")
-            ]
-            fields.extend(
-                str(value).lower()
-                for value in _searchable_tags(metadata.get("metadata_tags", {}))
-            )
-            text = "\x00".join(fields) + "\n"
-            starts.append(offset)
-            parts.append(text)
-            offset += len(text)
-        self._text = "".join(parts)
-        self._starts = starts
+@dataclass
+class _VectorBranch:
+    """One vector index's view of the candidates: a row per candidate file."""
 
-    def indices(self, query: str) -> List[int]:
-        query_lower = query.lower().strip()
-        if not query_lower:
-            return []
-        needles = {query_lower}
-        needles.update(t.strip() for t in re.split(r'[_\-\s]+', query_lower) if t.strip())
-        if any("\x00" in needle or "\n" in needle for needle in needles):
-            return list(range(len(self._starts)))
-        text, starts = self._text, self._starts
-        found = set()
-        for needle in needles:
-            position = text.find(needle)
-            while position >= 0:
-                row = bisect_right(starts, position) - 1
-                found.add(row)
-                if row + 1 >= len(starts):
-                    break
-                position = text.find(needle, starts[row + 1])
-        return sorted(found)
+    vectors: Optional[np.ndarray]
+    present: np.ndarray
+    sample: np.ndarray
+    queries: Sequence[np.ndarray]
+
+    def z_scores(self, variant: int) -> np.ndarray:
+        """How far each file stands out; a file without a vector counts as typical."""
+        if self.vectors is None or not len(self.sample):
+            return np.zeros(len(self.present), dtype=np.float32)
+        query = self.queries[variant]
+        scores = z_scores(self.vectors @ query, self.sample @ query)
+        scores[~self.present] = 0.0
+        return scores
+
+    def similarity(self, variant: int, row: int) -> float:
+        if self.vectors is None or not self.present[row]:
+            return 0.0
+        return float(self.vectors[row] @ self.queries[variant])
+
 
 
 @dataclass
@@ -240,12 +227,10 @@ class ChineseTextProcessor:
 
 class OptimizedAudioSearcher(AudioSearcher):
     """
-    优化的音频搜索器 - 支持三层搜索架构
+    优化的音频搜索器 - 混合排序
 
-    搜索优先级：
-    1. 第1层：精确关键词搜索（文件名、标签、路径完全匹配）
-    2. 第2层：分词扩展搜索（中文分词、UCS关键词、中英文同义词）
-    3. 第3层：纯语义搜索（CLAP embedding，作为兜底）
+    候选文件来自关键词匹配和两个向量索引的近邻，再统一按 core.ranking 的公式打分。
+    中文分词和 UCS 关键词只作为较低权重的扩展查询。
     """
 
     def __init__(self, *args, **kwargs):
@@ -275,619 +260,7 @@ class OptimizedAudioSearcher(AudioSearcher):
         # 加载配置
         self._keyword_boost = getattr(config, 'KEYWORD_BOOST_FACTOR', 1.2)
         self._semantic_decay = getattr(config, 'SEMANTIC_DECAY_FACTOR', 1.0)
-
-    def _compute_adaptive_score(
-        self,
-        keyword_score: float,
-        semantic_score: float,
-        match_level: str
-    ) -> float:
-        """
-        自适应评分：根据匹配类型计算最终分数
-
-        Args:
-            keyword_score: 关键词匹配分数 (0.0-1.0)
-            semantic_score: 语义相似度 (0.0-1.0)
-            match_level: 匹配级别 ("exact", "partial", "weak", "none")
-
-        Returns:
-            最终评分 (0.0-1.0)
-        """
-        if match_level == "exact":
-            # 精确匹配：1.0，给予最高分
-            return 1.0
-
-        elif match_level == "partial":
-            # 部分匹配：0.80-0.95，关键词加权
-            return 0.80 + min(keyword_score * 0.15, 0.15)
-
-        elif match_level == "weak":
-            # 弱匹配：0.60-0.80，关键词和语义混合
-            base_score = max(keyword_score * 0.6, semantic_score * 0.4)
-            return 0.60 + min(base_score * 0.20, 0.20)
-
-        else:  # "none"
-            # 无关键词匹配：纯语义，适当衰减
-            return semantic_score * 0.85
-
-    def _keyword_match_score(
-        self,
-        query: str,
-        filename: str,
-        metadata: Dict[str, Any]
-    ) -> Tuple[float, str]:
-        """
-        计算关键词匹配分数（文件名和标签优先）
-
-        Args:
-            query: 查询文本
-            filename: 文件名
-            metadata: 文件元数据
-
-        Returns:
-            (关键词匹配分数, 匹配级别)
-            - 分数: 0.0 - 1.0
-            - 级别: "exact", "partial", "weak", "none"
-        """
-        query_lower = query.lower().strip()
-        if not query_lower:
-            return 0.0, "none"
-
-        scores = []
-        match_level = "none"
-
-        # 支持中英文的分词（按空格、下划线、连字符分隔）
-        query_tokens = [t.strip() for t in re.split(r'[_\-\s]+', query_lower) if t.strip()]
-
-        # 1. 文件名完全匹配（最高优先级）
-        filename_lower = filename.lower()
-        filename_base = os.path.splitext(filename_lower)[0]
-
-        # 完全匹配：查询词与文件名完全一致
-        if query_lower == filename_base:
-            scores.append(1.0)
-            match_level = "exact"
-        elif query_lower in filename_base:
-            # 查询词是文件名的子串
-            scores.append(0.95)
-            if match_level != "exact":
-                match_level = "exact"
-
-        # 文件名包含查询词的大部分（支持中英文）
-        if len(query_tokens) > 1:
-            matching_tokens = sum(1 for t in query_tokens if t in filename_base)
-            match_ratio = matching_tokens / len(query_tokens)
-            if matching_tokens == len(query_tokens):
-                # 所有词都匹配
-                scores.append(0.92)
-                if match_level != "exact":
-                    match_level = "exact"
-            elif match_ratio >= 0.7:
-                # 70%以上词匹配
-                scores.append(0.85 + match_ratio * 0.05)
-                if match_level == "none":
-                    match_level = "partial"
-            elif match_ratio > 0:
-                # 部分词匹配
-                scores.append(0.6 + match_ratio * 0.2)
-                if match_level == "none":
-                    match_level = "weak"
-        elif len(query_tokens) == 1:
-            # 单 token 匹配
-            token = query_tokens[0]
-            if token == filename_base:
-                scores.append(1.0)
-                match_level = "exact"
-            elif token in filename_base:
-                scores.append(0.88)
-                if match_level != "exact":
-                    match_level = "partial"
-
-        # 2. 解析后的文件名描述匹配
-        name_description = metadata.get("name_description", "")
-        if name_description and query_lower in name_description.lower():
-            scores.append(0.9)
-            if match_level == "none":
-                match_level = "partial"
-
-        # 3. 文件夹路径匹配
-        folder_path = metadata.get("folder_path", "")
-        if folder_path and query_lower in folder_path.lower():
-            scores.append(0.6)
-            if match_level == "none":
-                match_level = "weak"
-
-        # 4. 元数据标签匹配（ID3标签、BWF标签等）
-        searchable_tags = _searchable_tags(metadata.get("metadata_tags", {}))
-        if any(query_lower in str(value).lower() for value in searchable_tags):
-            scores.append(0.75)
-            if match_level == "none":
-                match_level = "partial"
-
-        # 5. 文件名分词匹配
-        parsed_name = metadata.get("parsed_name", "")
-        if parsed_name:
-            parsed_lower = parsed_name.lower()
-            if query_lower in parsed_lower:
-                scores.append(0.8)
-                if match_level == "none":
-                    match_level = "weak"
-
-        return max(scores) if scores else 0.0, match_level
-
-    def _get_all_files(
-        self,
-        filters: Optional[Dict[str, Any]] = None
-    ) -> List[Dict[str, Any]]:
-        """获取所有文件用于关键词搜索（从 SQLite 数据库获取，支持未索引的文件）"""
-        try:
-            # 从 SQLite 数据库获取文件列表，而不是 ChromaDB
-            # 这样可以搜索到未索引的文件（只有元数据，没有向量）
-            from core.database import get_db_manager
-            db_manager = get_db_manager()
-            
-            # 获取当前工程的文件记录，避免关键词搜索跨工程串数据
-            # Loading full records would also load every waveform (~40 KB each).
-            all_records = db_manager.get_keyword_search_rows(self.project_id)
-
-            # 转换为与 ChromaDB 元数据兼容的格式
-            all_files = []
-            for record in all_records:
-                # 从 filename 提取格式（扩展名）
-                filename = record["filename"]
-                file_ext = filename.split('.')[-1].lower() if '.' in filename else ""
-
-                metadata = {
-                    "file_id": record["file_uuid"],
-                    "file_path": record["path"],
-                    "filename": filename,
-                    "duration": record["duration"],
-                    "format": file_ext,
-                    "size": record["file_size"],
-                    "sample_rate": record["sample_rate"],
-                    "channels": record["channels"],
-                    "folder_path": "",  # SQLite 中没有这个字段
-                    "parsed_name": "",  # SQLite 中没有这个字段
-                    "name_description": "",  # SQLite 中没有这个字段
-                    "metadata_tags": record["tags"],  # 使用 tags 字段
-                }
-                
-                # 应用过滤条件
-                if filters:
-                    skip = False
-                    for key, condition in filters.items():
-                        if key == "duration":
-                            # 处理 $gte, $lte 等条件
-                            if isinstance(condition, dict):
-                                if "$gte" in condition and metadata.get("duration", 0) < condition["$gte"]:
-                                    skip = True
-                                    break
-                                if "$lte" in condition and metadata.get("duration", 0) > condition["$lte"]:
-                                    skip = True
-                                    break
-                            elif metadata.get("duration") != condition:
-                                skip = True
-                                break
-                        elif key in ["sample_rate", "channels"]:
-                            if metadata.get(key) != condition:
-                                skip = True
-                                break
-                        elif key == "format":
-                            if metadata.get("format", "").lower() != condition.lower():
-                                skip = True
-                                break
-                    
-                    if skip:
-                        continue
-                
-                all_files.append(metadata)
-            
-            logger.info(f"从 SQLite 获取文件列表完成: {len(all_files)} 个文件")
-            return all_files
-            
-        except Exception as e:
-            logger.warning(f"从 SQLite 获取文件列表失败: {e}")
-            # 如果 SQLite 获取失败，回退到 ChromaDB
-            try:
-                all_files = []
-                offset = 0
-                batch_size = 10000
-                
-                while True:
-                    results = self.collection.get(
-                        limit=batch_size,
-                        offset=offset,
-                        where=build_chroma_where(filters)
-                    )
-                    
-                    if not results or not results.get("ids"):
-                        break
-                    
-                    for i, file_id in enumerate(results["ids"]):
-                        metadata = dict(results["metadatas"][i] or {})
-                        metadata["file_id"] = str(file_id)
-                        all_files.append(metadata)
-                    
-                    if len(results["ids"]) < batch_size:
-                        break
-                    
-                    offset += batch_size
-                    
-                    if offset > 1000000:
-                        logger.warning(f"文件数量超过100万，停止获取更多文件")
-                        break
-                
-                logger.info(f"从 ChromaDB 获取文件列表完成: {len(all_files)} 个文件")
-                return all_files
-            except Exception as e2:
-                logger.error(f"从 ChromaDB 获取文件列表也失败: {e2}")
-                return []
-
-    def _exact_keyword_search(
-        self,
-        query: str,
-        filters: Optional[Dict[str, Any]] = None,
-        files_snapshot: Optional[List[Dict[str, Any]]] = None,
-        candidates: Optional[KeywordCandidates] = None,
-    ) -> List[SearchResult]:
-        """
-        第1层：精确关键词搜索
-
-        匹配规则：
-        - 文件名完全包含查询词
-        - 标签包含查询词
-        - 文件夹路径包含查询词
-        """
-        if not query or not query.strip():
-            return []
-
-        all_files = files_snapshot if files_snapshot is not None else self._get_all_files(filters)
-        candidates = candidates or KeywordCandidates(all_files)
-        results = []
-
-        for index in candidates.indices(query):
-            metadata = all_files[index]
-            filename = metadata.get("filename", "")
-            keyword_score, match_level = self._keyword_match_score(query, filename, metadata)
-
-            # 放宽匹配要求：包含 weak 匹配，同时降低分数阈值到 0.3
-            if match_level in ("exact", "partial", "weak") and keyword_score >= 0.3:
-                final_score = self._compute_adaptive_score(
-                    keyword_score, 0.0, match_level
-                )
-
-                results.append(SearchResult(
-                    file_path=metadata.get("file_path", ""),
-                    filename=filename,
-                    similarity=final_score,
-                    duration=metadata.get("duration", 0.0),
-                    format=metadata.get("format", "") or "",
-                    metadata={
-                        **metadata,
-                        "match_level": match_level,
-                        "keyword_score": keyword_score,
-                        "semantic_score": 0.0,
-                        "search_layer": 1
-                    }
-                ))
-
-        # 按分数排序
-        results.sort(key=lambda x: x.similarity, reverse=True)
-        return results
-
-    def _expanded_keyword_search(
-        self,
-        query: str,
-        filters: Optional[Dict[str, Any]] = None,
-        files_snapshot: Optional[List[Dict[str, Any]]] = None,
-        expanded_queries: Optional[List[str]] = None,
-        candidates: Optional[KeywordCandidates] = None,
-    ) -> List[SearchResult]:
-        """
-        第2层：分词扩展搜索
-
-        使用中文分词 + UCS 关键词扩展进行多路召回
-        """
-        if not query or not query.strip():
-            return []
-
-        # 获取扩展查询词
-        expanded_queries = list(
-            expanded_queries
-            if expanded_queries is not None
-            else self._text_processor.expand_query(query)
-        )
-
-        # 如果扩展结果很少（只有原始查询），也尝试使用扩展词本身
-        # 这样可以搜索文件名包含查询词的文件
-        if len(expanded_queries) <= 1:
-            # 尝试使用原始查询的分词结果进行搜索
-            tokens = self._text_processor.tokenize(query)
-            if tokens and len(tokens) > 1:
-                expanded_queries.extend(tokens)
-            # 不再直接返回空列表，而是继续使用原始查询进行搜索
-
-        all_files = files_snapshot if files_snapshot is not None else self._get_all_files(filters)
-        candidates = candidates or KeywordCandidates(all_files)
-        results = []
-
-        # 使用集合跟踪已处理的文件，避免重复
-        processed_paths = set()
-
-        for expanded_query in expanded_queries:
-            # 对于英文单词等没有扩展的查询，也需要搜索原始查询
-            is_original = expanded_query.lower() == query.lower()
-
-            # 不再跳过原始查询，确保原始查询的精确匹配结果被包含
-            # 即使与第1层有重复，后续会去重并保留最高分数
-
-            for index in candidates.indices(expanded_query):
-                metadata = all_files[index]
-                file_path = metadata.get("file_path", "")
-
-                # 避免重复处理同一文件
-                if file_path in processed_paths:
-                    continue
-
-                filename = metadata.get("filename", "")
-                keyword_score, match_level = self._keyword_match_score(
-                    expanded_query, filename, metadata
-                )
-
-                # 对于无扩展的查询，降低匹配要求
-                min_score = 0.3 if len(expanded_queries) <= 1 else 0.5
-                if match_level in ("exact", "partial", "weak") and keyword_score >= min_score:
-                    processed_paths.add(file_path)
-                    final_score = self._compute_adaptive_score(
-                        keyword_score, 0.0, match_level
-                    )
-
-                    results.append(SearchResult(
-                        file_path=file_path,
-                        filename=filename,
-                        similarity=final_score,
-                        duration=metadata.get("duration", 0.0),
-                        format=metadata.get("format", "") or "",
-                        metadata={
-                            **metadata,
-                            "match_level": match_level,
-                            "keyword_score": keyword_score,
-                            "semantic_score": 0.0,
-                            "search_layer": 2,
-                            "matched_query": expanded_query
-                        }
-                    ))
-
-        # 按分数排序
-        results.sort(key=lambda x: x.similarity, reverse=True)
-        return results
-
-    def _keyword_search_from_snapshot(
-        self,
-        query: str,
-        filters: Optional[Dict[str, Any]] = None,
-    ) -> Tuple[List[str], List[SearchResult], List[SearchResult]]:
-        """Expand and match a query against one immutable metadata snapshot.
-
-        The caller may run this entire method in a worker thread so both the
-        SQLite read and O(files × expanded terms) matching stay off the event
-        loop.  Exact and expanded branches intentionally share the same list.
-        """
-        expanded_queries = list(self._text_processor.expand_query(query))
-        if query not in expanded_queries:
-            expanded_queries.insert(0, query)
-        files_snapshot = self._get_all_files(filters)
-        candidates = KeywordCandidates(files_snapshot)
-        exact_results = self._exact_keyword_search(
-            query, filters, files_snapshot=files_snapshot, candidates=candidates
-        )
-        expanded_results = self._expanded_keyword_search(
-            query,
-            filters,
-            files_snapshot=files_snapshot,
-            expanded_queries=expanded_queries,
-            candidates=candidates,
-        )
-        return expanded_queries, exact_results, expanded_results
-
-    def _ready_vector_results(
-        self,
-        results: List[SearchResult],
-        kind: str,
-    ) -> List[SearchResult]:
-        """Exclude Chroma rows SQLite has marked pending/failed/stale."""
-        if not results:
-            return []
-        from core.database import get_db_manager
-
-        ready = get_db_manager().get_ready_artifact_ids(
-            self.project_id,
-            kind,
-            (result.metadata.get("file_id") for result in results),
-        )
-        return [
-            result for result in results
-            if str(result.metadata.get("file_id") or "") in ready
-        ]
-
-    def _semantic_search(
-        self,
-        query_embedding: np.ndarray,
-        query: str = "",
-        top_k: int = 100,
-        min_similarity: float = 0.0,
-        filters: Optional[Dict[str, Any]] = None
-    ) -> List[SearchResult]:
-        """
-        第3层：纯语义搜索（CLAP embedding）
-
-        作为兜底，确保任何查询都有语义相关的结果
-
-        Args:
-            query_embedding: 查询的 embedding 向量
-            query: 原始查询文本（用于文件名匹配）
-            top_k: 返回结果数量
-            min_similarity: 最小相似度阈值
-            filters: 过滤条件
-        """
-        where_clause = build_chroma_where(filters)
-
-        # 获取更多结果用于筛选
-        collection_count = int(self.collection.count())
-        if collection_count <= 0 or self.needs_rebuild:
-            return []
-        search_k = min(top_k * 3, 500, collection_count)
-
-        results = self.collection.query(
-            query_embeddings=[query_embedding.tolist()],
-            n_results=search_k,
-            where=where_clause
-        )
-
-        semantic_results = []
-        if results and results.get("ids") and len(results["ids"]) > 0:
-            ids = results["ids"][0]
-            distances = results["distances"][0]
-            metadatas = results["metadatas"][0]
-
-            for i, file_id in enumerate(ids):
-                distance = distances[i]
-                semantic_sim = cosine_similarity_from_distance(distance)
-
-                metadata = dict(metadatas[i] or {})
-                metadata["file_id"] = str(file_id)
-                filename = metadata.get("filename", "")
-
-                # 计算文件名匹配分数（基于原始查询）
-                keyword_score = 0.0
-                match_level = "none"
-                if query:
-                    keyword_score, match_level = self._keyword_match_score(
-                        query, filename, metadata
-                    )
-
-                # 综合语义相似度和文件名匹配
-                if match_level in ("exact", "partial", "weak"):
-                    # 如果有文件名匹配，提高分数
-                    if match_level == "exact":
-                        final_score = 0.95 + min(keyword_score * 0.05, 0.05)
-                    elif match_level == "partial":
-                        final_score = 0.70 + min(keyword_score * 0.20, 0.20)
-                    else:  # weak
-                        final_score = keyword_score * 0.5 + semantic_sim * 0.5
-                else:
-                    # 纯语义搜索
-                    final_score = semantic_sim
-
-                if final_score >= min_similarity:
-                    semantic_results.append(SearchResult(
-                        file_path=metadata.get("file_path", ""),
-                        filename=filename,
-                        similarity=final_score,
-                        duration=metadata.get("duration", 0.0),
-                        format=metadata.get("format", "") or "",
-                        metadata={
-                            **metadata,
-                            "match_level": match_level,
-                            "keyword_score": keyword_score,
-                            "semantic_score": semantic_sim,
-                            "search_layer": 3,
-                            "distance": distance
-                        }
-                    ))
-
-        # 按分数排序
-        semantic_results.sort(key=lambda x: x.similarity, reverse=True)
-        return semantic_results[:top_k]
-
-    def _merge_and_rank(
-        self,
-        results: List[SearchResult],
-        top_k: int,
-        min_similarity: float = 0.0
-    ) -> List[SearchResult]:
-        """
-        合并并排序搜索结果
-
-        Args:
-            results: 所有搜索结果列表
-            top_k: 返回结果数量
-            min_similarity: 最小相似度阈值
-
-        Returns:
-            去重并排序后的结果
-        """
-        if not results:
-            return []
-
-        # 按文件路径去重，保留最高分数的结果
-        seen_paths = {}
-        for r in results:
-            if r.file_path not in seen_paths or r.similarity > seen_paths[r.file_path].similarity:
-                seen_paths[r.file_path] = r
-
-        # 按分数排序
-        unique_results = sorted(
-            seen_paths.values(),
-            key=lambda x: (x.similarity, x.metadata.get("search_layer", 99)),
-            reverse=True
-        )
-
-        # 过滤低于阈值的
-        filtered_results = [r for r in unique_results if r.similarity >= min_similarity]
-
-        return filtered_results[:top_k]
-
-    def _hybrid_search(
-        self,
-        query: str,
-        query_embedding: np.ndarray,
-        top_k: int,
-        min_similarity: float,
-        filters: Optional[Dict[str, Any]] = None
-    ) -> List[SearchResult]:
-        """
-        三层混合搜索
-
-        搜索流程：
-        1. 第1层：精确关键词搜索
-        2. 第2层：分词扩展搜索
-        3. 第3层：纯语义搜索（兜底）
-
-        Args:
-            query: 查询文本（原始查询，用于文件名匹配）
-            query_embedding: 查询的 embedding 向量
-            top_k: 返回结果数量
-            min_similarity: 最小相似度阈值
-            filters: 过滤条件
-
-        Returns:
-            搜索结果列表
-        """
-        all_results = []
-
-        # Both keyword layers share one SQLite/Chroma metadata snapshot.
-        _, exact_results, expanded_results = self._keyword_search_from_snapshot(
-            query, filters
-        )
-        all_results.extend(exact_results)
-        logger.debug(f"第1层(精确关键词): 找到 {len(exact_results)} 个结果")
-
-        all_results.extend(expanded_results)
-        logger.debug(f"第2层(分词扩展): 找到 {len(expanded_results)} 个结果")
-
-        # 第3层：语义搜索（兜底，使用语义相似度）
-        semantic_results = self._semantic_search(
-            query_embedding, query, top_k, min_similarity, filters
-        )
-        all_results.extend(semantic_results)
-        logger.debug(f"第3层(语义搜索): 找到 {len(semantic_results)} 个结果")
-
-        # 合并去重并排序
-        merged_results = self._merge_and_rank(all_results, top_k * 2, min_similarity)
-        logger.debug(f"合并后总计: {len(merged_results)} 个结果")
-
-        return merged_results[:top_k]
+        self._library_samples: Dict[str, np.ndarray] = {}
 
     def _single_query_semantic_search(
         self,
@@ -955,92 +328,266 @@ class OptimizedAudioSearcher(AudioSearcher):
         except Exception:
             return "text-config:unknown"
 
-    def _weighted_merge_results(
+    def _keyword_index(self) -> KeywordIndex:
+        """This project's word index, rebuilt only when its file list changed."""
+        from core.database import get_db_manager
+
+        manager = get_db_manager()
+        signature = manager.get_file_list_signature(self.project_id)
+        with _keyword_index_lock:
+            cached = _keyword_indexes.get(self.project_id)
+            if cached is not None and cached[0] == signature:
+                return cached[1]
+            started = time.time()
+            index = KeywordIndex(manager.get_keyword_search_rows(self.project_id))
+            _keyword_indexes[self.project_id] = (signature, index)
+            logger.info(
+                "关键词索引已建立: %s 个文件, 耗时 %.1fs", index.size, time.time() - started
+            )
+            return index
+
+    def _query_variants(
+        self, query: str, alternatives: Optional[Sequence[str]] = None
+    ) -> List[QueryVariant]:
+        """The texts to search: what was asked, then dictionary expansions of it."""
+        asked = [
+            text
+            for text in dict.fromkeys(
+                str(item or "").strip() for item in (query, *(alternatives or ()))
+            )
+            if text
+        ]
+        weights = {text: 1.0 for text in asked}
+        for text in asked:
+            for expansion in self._text_processor.expand_query(text):
+                if has_content_words(expansion):
+                    weights.setdefault(expansion, EXPANSION_WEIGHT)
+        return [
+            QueryVariant(text, weight)
+            for text, weight in list(weights.items())[:MAX_QUERY_VARIANTS]
+        ]
+
+    @staticmethod
+    def _nearest_file_ids(
+        collection: Any,
+        queries: Sequence[np.ndarray],
+        limit: int,
+        filters: Optional[Dict[str, Any]],
+    ) -> List[str]:
+        count = int(collection.count())
+        if count <= 0:
+            return []
+        raw = collection.query(
+            query_embeddings=[vector.tolist() for vector in queries],
+            n_results=min(limit, count),
+            where=build_chroma_where(filters),
+            include=[],
+        )
+        return list(
+            dict.fromkeys(file_id for ids in raw.get("ids") or [] for file_id in ids)
+        )
+
+    @staticmethod
+    def _vectors_of(
+        collection: Any, file_ids: Sequence[str]
+    ) -> Tuple[Optional[np.ndarray], np.ndarray]:
+        """Unit vectors for file_ids in order, and which files have one."""
+        rows = {file_id: row for row, file_id in enumerate(file_ids)}
+        present = np.zeros(len(file_ids), dtype=bool)
+        matrix: Optional[np.ndarray] = None
+        for start in range(0, len(file_ids), VECTOR_BATCH_SIZE):
+            found = collection.get(
+                ids=list(file_ids[start : start + VECTOR_BATCH_SIZE]),
+                include=["embeddings"],
+            )
+            if not len(found["ids"]):
+                continue
+            vectors = _unit_vectors(found["embeddings"])
+            if matrix is None:
+                matrix = np.zeros((len(file_ids), vectors.shape[1]), dtype=np.float32)
+            where = [rows[file_id] for file_id in found["ids"]]
+            matrix[where] = vectors
+            present[where] = True
+        return matrix, present
+
+    def _library_sample(
+        self, kind: str, collection: Any, index: KeywordIndex
+    ) -> np.ndarray:
+        """Vectors from across the library, to judge what is typical for a query."""
+        cached = self._library_samples.get(kind)
+        if cached is not None:
+            return cached
+        picks = np.random.default_rng(0).choice(
+            index.size, min(LIBRARY_SAMPLE_SIZE, index.size), replace=False
+        )
+        matrix, present = self._vectors_of(
+            collection, [index.file_ids[position] for position in picks]
+        )
+        sample = matrix[present] if matrix is not None else np.zeros((0, 0), np.float32)
+        if len(sample) < MIN_RANDOM_SAMPLE and int(collection.count()) > len(sample):
+            # Mostly unindexed so far: random files rarely have vectors yet.
+            found = collection.get(limit=LIBRARY_SAMPLE_SIZE, include=["embeddings"])
+            if len(found["ids"]):
+                sample = _unit_vectors(found["embeddings"])
+        if len(sample):
+            self._library_samples[kind] = sample
+        return sample
+
+    def _vector_branch(
         self,
-        keyword_results: List[SearchResult],
-        audio_results: List[SearchResult],
-        text_results: List[SearchResult],
+        kind: str,
+        collection: Any,
+        queries: Sequence[np.ndarray],
+        file_ids: Sequence[str],
+        index: KeywordIndex,
+        states: Mapping[str, int],
+    ) -> "_VectorBranch":
+        vectors, present = self._vectors_of(collection, file_ids)
+        if int(states.get("ready", 0)) != sum(states.values()):
+            # SQLite decides which Chroma rows are current: pending, failed and
+            # stale rows may hold a vector of an older version of the file.
+            from core.database import get_db_manager
+
+            ready = get_db_manager().get_ready_artifact_ids(
+                self.project_id,
+                f"{kind}_vector",
+                (file_id for file_id, has in zip(file_ids, present) if has),
+            )
+            present &= np.fromiter(
+                (file_id in ready for file_id in file_ids), bool, len(file_ids)
+            )
+        return _VectorBranch(
+            vectors, present, self._library_sample(kind, collection, index), queries
+        )
+
+    def _rank(
+        self,
+        index: KeywordIndex,
+        variants: Sequence[QueryVariant],
+        audio_queries: Optional[Sequence[np.ndarray]],
+        text_queries: Optional[Sequence[np.ndarray]],
+        artifact_counts: Mapping[str, Mapping[str, int]],
         *,
         top_k: int,
+        offset: int,
         min_similarity: float,
-        audio_available: bool,
-        text_available: bool,
-    ) -> Tuple[List[SearchResult], Dict[str, float]]:
-        """Merge branches using the v0.2 weights and expose component scores."""
-        configured = {"audio": 0.55, "text": 0.30, "keyword": 0.15}
-        enabled = {
-            "audio": audio_available,
-            "text": text_available,
-            "keyword": True,
-        }
-        weight_total = sum(configured[name] for name, active in enabled.items() if active)
-        weights = {
-            name: (configured[name] / weight_total if active and weight_total else 0.0)
-            for name, active in enabled.items()
-        }
-
-        candidates: Dict[str, Dict[str, Any]] = {}
-
-        def add(result: SearchResult, component: str, score: float) -> None:
-            key = result.file_path or f"filename:{result.filename}"
-            entry = candidates.setdefault(
-                key,
-                {
-                    "result": result,
-                    "audio": 0.0,
-                    "text": 0.0,
-                    "keyword": 0.0,
-                },
-            )
-            entry[component] = max(entry[component], max(0.0, float(score)))
-            # Prefer the richer record while preserving all score metadata.
-            if len(result.metadata) > len(entry["result"].metadata):
-                entry["result"] = result
-            else:
-                entry["result"].metadata.update(result.metadata)
-
-        for result in keyword_results:
-            add(
-                result,
-                "keyword",
-                result.metadata.get("keyword_score", result.similarity),
-            )
-        for result in audio_results:
-            add(
-                result,
-                "audio",
-                result.metadata.get("audio_score", result.metadata.get("semantic_score", result.similarity)),
-            )
-        for result in text_results:
-            add(result, "text", result.metadata.get("text_score", result.similarity))
-
-        merged: List[SearchResult] = []
-        for entry in candidates.values():
-            score = sum(entry[name] * weights[name] for name in weights)
-            if score < min_similarity:
+        filters: Optional[Dict[str, Any]],
+    ) -> Tuple[List[SearchResult], int, Dict[str, float]]:
+        """Score keyword matches and nearest neighbours; return the requested page."""
+        keyword_by_variant = [index.score(variant.text) for variant in variants]
+        allowed = index.allowed(filters)
+        best_keyword = np.max(
+            [v.weight * s for v, s in zip(variants, keyword_by_variant)], axis=0
+        )
+        if allowed is not None:
+            best_keyword = best_keyword * allowed
+        pools = [keyword_candidates(best_keyword, MAX_KEYWORD_CANDIDATES)]
+        nearest = min(max((offset + top_k) * 3, 100), MAX_NEAREST_CANDIDATES)
+        branches = (
+            ("audio", self.collection, audio_queries),
+            ("text", self._text_searcher.collection, text_queries),
+        )
+        for kind, collection, queries in branches:
+            if queries is None:
                 continue
-            source: SearchResult = entry["result"]
-            metadata = dict(source.metadata)
-            metadata.update(
-                {
-                    "audio_score": entry["audio"],
-                    "text_score": entry["text"],
-                    "keyword_score": entry["keyword"],
-                    "score_weights": weights,
-                }
-            )
-            merged.append(
-                SearchResult(
-                    file_path=source.file_path,
-                    filename=source.filename,
-                    similarity=float(np.clip(score, 0.0, 1.0)),
-                    duration=source.duration,
-                    format=source.format,
-                    metadata=metadata,
+            try:
+                found = self._nearest_file_ids(collection, queries, nearest, filters)
+            except Exception as exc:
+                logger.warning("%s 向量检索失败，只用其余结果: %s", kind, exc)
+                continue
+            pools.append(
+                np.array(
+                    [index.positions[f] for f in found if f in index.positions],
+                    dtype=np.int64,
                 )
             )
-        merged.sort(key=lambda result: result.similarity, reverse=True)
-        return merged[:top_k], weights
+        candidates = np.unique(np.concatenate(pools).astype(np.int64))
+        if allowed is not None:
+            candidates = candidates[allowed[candidates]]
+        file_ids = [index.file_ids[position] for position in candidates]
+
+        loaded: Dict[str, Optional[_VectorBranch]] = {"audio": None, "text": None}
+        for kind, collection, queries in branches:
+            if queries is None or not file_ids:
+                continue
+            try:
+                loaded[kind] = self._vector_branch(
+                    kind,
+                    collection,
+                    queries,
+                    file_ids,
+                    index,
+                    artifact_counts.get(f"{kind}_vector", {}),
+                )
+            except Exception as exc:
+                logger.warning("读取 %s 向量失败，按可用分支排序: %s", kind, exc)
+        audio, text = loaded["audio"], loaded["text"]
+
+        size = len(candidates)
+        best = np.full(size, -1.0, dtype=np.float32)
+        keyword_best = np.zeros(size, dtype=np.float32)
+        semantic_best = np.zeros(size, dtype=np.float32)
+        chosen = np.zeros(size, dtype=np.int32)
+        for number, variant in enumerate(variants):
+            keyword = keyword_by_variant[number][candidates]
+            semantic = semantic_scores(
+                audio.z_scores(number) if audio else None,
+                text.z_scores(number) if text else None,
+            )
+            score = variant.weight * combined_scores(keyword, semantic)
+            better = score > best
+            best[better] = score[better]
+            keyword_best[better] = keyword[better]
+            if semantic is not None:
+                semantic_best[better] = semantic[better]
+            chosen[better] = number
+
+        order = np.argsort(-best, kind="stable")
+        order = order[best[order] >= min_similarity]
+        page = order[offset : offset + top_k]
+        weights = effective_weights(audio is not None, text is not None)
+
+        from core.database import get_db_manager
+
+        rows = {
+            row["file_uuid"]: row
+            for row in get_db_manager().get_search_result_rows(
+                self.project_id, [file_ids[row] for row in page]
+            )
+        }
+        results: List[SearchResult] = []
+        for row in page:
+            record = rows.get(file_ids[row])
+            if record is None:
+                continue  # Removed from the library after the index was built.
+            filename = record["filename"]
+            file_format = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+            results.append(
+                SearchResult(
+                    file_path=record["path"],
+                    filename=filename,
+                    similarity=float(np.clip(best[row], 0.0, 1.0)),
+                    duration=record["duration"] or 0.0,
+                    format=file_format,
+                    metadata={
+                        "file_id": file_ids[row],
+                        "file_path": record["path"],
+                        "filename": filename,
+                        "duration": record["duration"],
+                        "format": file_format,
+                        "size": record["file_size"],
+                        "sample_rate": record["sample_rate"],
+                        "channels": record["channels"],
+                        "keyword_score": float(keyword_best[row]),
+                        "semantic_score": float(semantic_best[row]),
+                        "audio_score": audio.similarity(chosen[row], row) if audio else 0.0,
+                        "text_score": text.similarity(chosen[row], row) if text else 0.0,
+                        "score_weights": weights,
+                        "matched_query": variants[chosen[row]].text,
+                    },
+                )
+            )
+        return results, len(order), weights
 
     async def search_async(
         self,
@@ -1051,24 +598,24 @@ class OptimizedAudioSearcher(AudioSearcher):
         use_cache: bool = True,
         progress_callback: Optional[Callable[[str, float], None]] = None,
         offset: int = 0,
+        alternatives: Optional[Sequence[str]] = None,
     ) -> Tuple[List[SearchResult], Dict[str, Any]]:
-        """Run project-isolated keyword + audio + metadata-text retrieval."""
+        """Rank files for a query. See core.ranking for what the score means.
+
+        alternatives are other wordings of the same request; a file only has to
+        match one of them.
+        """
         if top_k is None:
             top_k = config.TOP_K_RESULTS
         if min_similarity is None:
             min_similarity = config.SIMILARITY_THRESHOLD
         offset = max(0, int(offset))
-        fetch_k = int(top_k) + offset
         query = str(query or "").strip()
         if not query:
             return [], {"cache_hit": False, "total_found": 0, "returned": 0}
 
         start_time = time.time()
-        stats = {
-            "cache_hit": False,
-            "query_expansion": False,
-            "layers": {"exact": 0, "expanded": 0, "semantic": 0}
-        }
+        stats = {"cache_hit": False, "query_expansion": False}
 
         async def report(stage: str, progress: float) -> None:
             if progress_callback:
@@ -1088,6 +635,7 @@ class OptimizedAudioSearcher(AudioSearcher):
         cache_context = {
             "top_k": int(top_k),
             "offset": offset,
+            "alternatives": list(alternatives or ()),
             "min_similarity": float(min_similarity),
             "filters": filters or {},
             "project_id": self.project_id,
@@ -1114,17 +662,13 @@ class OptimizedAudioSearcher(AudioSearcher):
                 return cached.results, stats
 
         await report("preparing_query", 0.2)
+        variants = self._query_variants(query, alternatives)
+        if len(variants) > 1:
+            stats["query_expansion"] = True
+            stats["expanded_queries"] = [variant.text for variant in variants]
 
         await report("keyword_searching", 0.3)
-        expanded_queries, exact_results, expanded_results = await asyncio.to_thread(
-            self._keyword_search_from_snapshot, query, filters
-        )
-        if len(expanded_queries) > 1:
-            stats["query_expansion"] = True
-            stats["expanded_queries"] = expanded_queries
-        stats["layers"]["exact"] = len(exact_results)
-        stats["layers"]["expanded"] = len(expanded_results)
-        keyword_results = exact_results + expanded_results
+        index = await asyncio.to_thread(self._keyword_index)
 
         from core.database import get_db_manager
 
@@ -1132,7 +676,7 @@ class OptimizedAudioSearcher(AudioSearcher):
             get_db_manager().get_artifact_counts, self.project_id
         )
 
-        audio_results: List[SearchResult] = []
+        audio_queries: Optional[List[np.ndarray]] = None
         audio_available = bool(
             embedder is not None
             and not self.needs_rebuild
@@ -1142,38 +686,19 @@ class OptimizedAudioSearcher(AudioSearcher):
         )
         if audio_available:
             await report("generating_embedding", 0.5)
-            for index, expanded_query in enumerate(expanded_queries):
-                try:
-                    query_embedding = await asyncio.to_thread(
-                        embedder.text_to_embedding, expanded_query
-                    )
-                    await report(
-                        f"semantic_searching_{index + 1}",
-                        0.5 + (index * 0.2 / max(1, len(expanded_queries))),
-                    )
-                    found = await asyncio.to_thread(
-                        self._semantic_search,
-                        query_embedding,
-                        expanded_query,
-                        fetch_k,
-                        0.0,
-                        filters,
-                    )
-                    for result in found:
-                        result.metadata["matched_query"] = expanded_query
-                        result.metadata["audio_score"] = result.metadata.get(
-                            "semantic_score", result.similarity
-                        )
-                    audio_results.extend(found)
-                except Exception as exc:
-                    logger.warning("音频语义查询 '%s' 失败: %s", expanded_query, exc)
-            audio_results = await asyncio.to_thread(
-                self._ready_vector_results, audio_results, "audio_vector"
-            )
-            stats["layers"]["semantic"] = len(audio_results)
+            try:
+                audio_queries = await asyncio.to_thread(
+                    lambda: [
+                        normalize_embedding(embedder.text_to_embedding(variant.text))
+                        for variant in variants
+                    ]
+                )
+            except Exception as exc:
+                audio_available = False
+                logger.warning("音频语义查询失败，按可用分支降级: %s", exc)
 
         await report("text_metadata_searching", 0.75)
-        text_results: List[SearchResult] = []
+        text_queries: Optional[List[np.ndarray]] = None
         text_available = bool(
             not self._text_searcher.needs_rebuild
             and int(self._text_searcher.collection.count()) > 0
@@ -1181,46 +706,40 @@ class OptimizedAudioSearcher(AudioSearcher):
         )
         if text_available:
             try:
-                text_results = await self._text_searcher.search(
-                    query=query,
-                    top_k=max(fetch_k * 3, fetch_k),
-                    min_similarity=0.0,
-                    filters=filters,
+                text_queries = await self._text_searcher.embed_queries(
+                    [variant.text for variant in variants]
                 )
             except Exception as exc:
-                text_available = False
                 logger.warning("文本元数据索引查询失败，按可用分支降级: %s", exc)
-        if text_results:
-            text_results = await asyncio.to_thread(
-                self._ready_vector_results, text_results, "text_vector"
-            )
-        stats["layers"]["text"] = len(text_results)
+            text_available = text_queries is not None
 
         await report("ranking_results", 0.85)
-        merged_results, weights = self._weighted_merge_results(
-            keyword_results,
-            audio_results,
-            text_results,
-            top_k=fetch_k,
-            min_similarity=min_similarity,
-            audio_available=audio_available,
-            text_available=text_available,
+        final_results, total_found, weights = await asyncio.to_thread(
+            self._rank,
+            index,
+            variants,
+            audio_queries,
+            text_queries,
+            artifact_counts,
+            top_k=int(top_k),
+            offset=offset,
+            min_similarity=float(min_similarity),
+            filters=filters,
         )
-        final_results = merged_results[offset : offset + int(top_k)]
 
         await report("caching", 0.95)
         if use_cache:
             await self._query_cache.set(
                 query,
                 final_results,
-                len(merged_results),
+                total_found,
                 **cache_context,
             )
 
         await report("complete", 1.0)
 
         stats["duration"] = time.time() - start_time
-        stats["total_found"] = len(merged_results)
+        stats["total_found"] = total_found
         stats["returned"] = len(final_results)
         stats["embedder_available"] = audio_available
         stats["text_index_available"] = text_available
@@ -1407,6 +926,11 @@ def get_optimized_searcher_sync(
 
 def reset_optimized_searcher(project_id: Optional[str] = None) -> None:
     """重置优化的搜索器单例"""
+    with _keyword_index_lock:
+        if project_id is None:
+            _keyword_indexes.clear()
+        else:
+            _keyword_indexes.pop(project_id, None)
     with _optimized_sync_lock:
         if project_id is None:
             _optimized_searchers.clear()

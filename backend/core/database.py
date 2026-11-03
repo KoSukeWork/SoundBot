@@ -2524,6 +2524,40 @@ class DatabaseManager:
                 FROM files WHERE project_id = ? ORDER BY created_at DESC
             """, (project_id,)).fetchall()
 
+    def get_file_list_signature(self, project_id: str) -> Tuple[int, int, int]:
+        """Changes whenever files are added or removed, or tags force a reindex."""
+        with self.get_cursor() as cursor:
+            files = cursor.execute(
+                "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM files WHERE project_id = ?",
+                (project_id,),
+            ).fetchone()
+            revision = cursor.execute(
+                "SELECT COALESCE(SUM(revision), 0) FROM index_manifests WHERE project_id = ?",
+                (project_id,),
+            ).fetchone()
+        return int(files[0]), int(files[1]), int(revision[0])
+
+    def get_search_result_rows(
+        self, project_id: str, file_ids: Iterable[str]
+    ) -> List[sqlite3.Row]:
+        """Result columns for specific files; all stored before the waveform peaks."""
+        selected = tuple(dict.fromkeys(str(value) for value in file_ids if value))
+        rows: List[sqlite3.Row] = []
+        for offset in range(0, len(selected), 500):
+            batch = selected[offset : offset + 500]
+            placeholders = ",".join("?" for _ in batch)
+            with self.get_cursor() as cursor:
+                rows.extend(cursor.execute(
+                    f"""
+                    SELECT file_uuid, path, filename, duration, sample_rate, channels,
+                           file_size
+                    FROM files
+                    WHERE file_uuid IN ({placeholders}) AND project_id = ?
+                    """,
+                    (*batch, project_id),
+                ).fetchall())
+        return rows
+
     def add_file_with_project(self, record: AudioFileRecord, project_id: str = 'default') -> bool:
         """
         添加文件到指定工程

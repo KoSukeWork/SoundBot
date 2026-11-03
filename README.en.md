@@ -45,7 +45,7 @@ The current source version is **v0.2.1-beta.3 (prerelease)**. This release fixes
 | Playback | Chromium-compatible formats use Electron Audio directly; incompatible containers are converted on demand to fingerprinted temporary WAV files under an LRU limit |
 | Data and projects | SQLite v3 is the single source of truth for files, waveforms, and index state; files and indexes are isolated by `project_id` |
 | Dual indexes | CLAP encodes the original sound; filename, logical folder, tags, UCS category, and description use a separate text-metadata index |
-| Search | Audio CLAP 0.55, text metadata 0.30, and keyword/UCS 0.15, with automatic renormalization when a branch is unavailable |
+| Search | Keywords 0.6 and semantics 0.4 (65% audio CLAP, 35% text metadata), with automatic renormalization when a branch is unavailable |
 | Index maintenance | Status, repair, and full rebuild operations; full rebuilds use a shadow collection and switch atomically only after validation |
 | AI assistant | Local and OpenAI-compatible LLMs are supported; if AI is unavailable, the original query is used for local search |
 | Privacy | No cloud telemetry; an external LLM/Embedding service receives text only after the user explicitly configures it |
@@ -147,13 +147,16 @@ SoundBot does not claim that a general text embedding can replace an audio encod
 - new collections always use the cosine metric and score with `similarity = 1 - distance`; legacy squared-L2 collections are never mixed with current results;
 - each manifest records model ID, pinned revision, dimensions, preprocessing version, engine fingerprint, cosine metric, collection name, and revision. A fingerprint mismatch prevents old vectors from being reused.
 
-Default hybrid-search weights are:
+The hybrid-search score is:
 
 ```text
-final score = audio CLAP × 0.55 + text metadata × 0.30 + keyword/UCS × 0.15
+final score = keywords × 0.6 + semantics × 0.4
+semantics = 1 - e^(-(z - 1) / 3), where z = audio CLAP z-score × 0.65 + text metadata z-score × 0.35; 0 when z ≤ 1
 ```
 
-If CLAP or a text service is unavailable, the remaining branches are proportionally renormalized. Each result exposes `audio_score`, `text_score`, `keyword_score`, and effective `score_weights` in `metadata`, making the ranking explainable. Cache keys contain the project, query, filters, index revision, model fingerprint, and pagination values.
+The keyword score is the share of query words found in the filename, tags, or folder names, with rarer words counting for more. A z-score says how far a file stands out from the whole library. A file named after every query word always ranks above one matched on semantics alone, and semantics order files that match equally well. UCS dictionary expansions count for less (× 0.7) and act as a fallback.
+
+If neither CLAP nor the text service is available, results rank by keywords alone; if only one is, semantics use that one. Each result exposes `audio_score`, `text_score`, `keyword_score`, and effective `score_weights` in `metadata`, making the ranking explainable. Cache keys contain the project, query, filters, index revision, model fingerprint, and pagination values.
 
 ### Repair missing items and full rebuild
 

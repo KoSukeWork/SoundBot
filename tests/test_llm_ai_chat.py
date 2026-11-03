@@ -82,7 +82,7 @@ class AIChatServiceTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(service, "_search", return_value=[]) as search:
             chunks = [chunk async for chunk in service.chat("暴雨", top_k=5)]
         search.assert_awaited_once_with(
-            "暴雨", 5, 0.1, project_id="project-a"
+            ["暴雨"], 5, 0.1, project_id="project-a"
         )
         searching = next(chunk for chunk in chunks if chunk["type"] == "searching")
         results = next(chunk for chunk in chunks if chunk["type"] == "results")
@@ -99,7 +99,7 @@ class AIChatServiceTests(unittest.IsolatedAsyncioTestCase):
         )
         with mock.patch.object(service, "_search", return_value=[]) as search:
             chunks = [chunk async for chunk in service.chat("手雷爆炸", top_k=5)]
-        search.assert_awaited_once_with("手雷爆炸", 5, 0.1, project_id="project-a")
+        search.assert_awaited_once_with(["手雷爆炸"], 5, 0.1, project_id="project-a")
         types = [chunk["type"] for chunk in chunks]
         self.assertLess(types.index("warning"), types.index("results"))
         warning = chunks[types.index("warning")]
@@ -127,10 +127,28 @@ class AIChatServiceTests(unittest.IsolatedAsyncioTestCase):
         )
         with mock.patch.object(service, "_search", return_value=[]) as search:
             chunks = [chunk async for chunk in service.chat("手雷爆炸", top_k=5)]
-        search.assert_awaited_once_with("grenade explosion", 5, 0.1, project_id="project-a")
+        search.assert_awaited_once_with(["grenade explosion"], 5, 0.1, project_id="project-a")
         self.assertNotIn("warning", [chunk["type"] for chunk in chunks])
         results = next(chunk for chunk in chunks if chunk["type"] == "results")
         self.assertFalse(results["fallback"])
+
+    async def test_model_keywords_are_searched_as_alternatives(self):
+        service = AIChatService(project_id="project-a")
+        service._llm_client = ScriptedLLM({
+            "type": "content",
+            "content": '{"type":"search","keywords":["grenade explosion","grenade blast"]}',
+        })
+        searcher = mock.Mock()
+        searcher.search_async = mock.AsyncMock(return_value=([], {}))
+        with mock.patch.object(service, "get_searcher", return_value=searcher):
+            _ = [chunk async for chunk in service.chat("手雷爆炸", top_k=5)]
+        searcher.search_async.assert_awaited_once_with(
+            query="grenade explosion",
+            alternatives=["grenade blast"],
+            top_k=5,
+            min_similarity=0.1,
+            use_cache=True,
+        )
 
     async def test_search_failure_is_an_error_not_an_empty_result(self):
         service = AIChatService(project_id="project-a")

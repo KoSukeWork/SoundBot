@@ -60,6 +60,50 @@ class DatabaseV2Tests(unittest.TestCase):
             manager._local.conn = None
         self.assertIn("COVERING INDEX idx_files_keyword", " ".join(str(step[-1]) for step in plan))
 
+    @staticmethod
+    def _close(manager: DatabaseManager) -> None:
+        """Windows cannot delete the temp directory while the database is open."""
+        manager._get_connection().close()
+        manager._local.conn = None
+
+    def test_file_list_signature_follows_files_and_index_revisions(self) -> None:
+        manager = DatabaseManager(str(self.root / "signature.db"))
+        try:
+            empty = manager.get_file_list_signature("default")
+            self.assertEqual(empty, (0, 0, 0))
+            audio = self.root / "door.wav"
+            audio.write_bytes(b"RIFF-test")
+            manager.upsert_file(AudioFileRecord(path=str(audio), filename=audio.name), "default")
+            added = manager.get_file_list_signature("default")
+            self.assertEqual(added[0], 1)
+            self.assertNotEqual(added, empty)
+            self.assertEqual(manager.get_file_list_signature("default"), added)
+            manager.upsert_index_manifest(
+                "default", "text_vector", state="stale", revision_increment=1
+            )
+            self.assertEqual(manager.get_file_list_signature("default")[2], added[2] + 1)
+        finally:
+            self._close(manager)
+
+    def test_search_result_rows_fetch_requested_files_in_one_project(self) -> None:
+        manager = DatabaseManager(str(self.root / "rows.db"))
+        try:
+            for name in ("one.wav", "two.wav", "three.wav"):
+                audio = self.root / name
+                audio.write_bytes(b"RIFF-test")
+                manager.upsert_file(AudioFileRecord(path=str(audio), filename=name), "default")
+            file_ids = [
+                row["file_uuid"] for row in manager.get_keyword_search_rows("default")
+                if row["filename"] != "three.wav"
+            ]
+            rows = manager.get_search_result_rows("default", [*file_ids, "missing", file_ids[0]])
+            self.assertEqual(sorted(row["filename"] for row in rows), ["one.wav", "two.wav"])
+            self.assertNotIn("peaks_json", rows[0].keys())
+            self.assertEqual(manager.get_search_result_rows("default", []), [])
+            self.assertEqual(manager.get_search_result_rows("other", file_ids), [])
+        finally:
+            self._close(manager)
+
     def test_ready_artifact_lookup_uses_primary_key_not_state_scan(self) -> None:
         manager = DatabaseManager(str(self.root / "ready.db"))
         file_ids = []

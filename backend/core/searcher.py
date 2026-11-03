@@ -344,6 +344,23 @@ class MetadataTextSearcher:
             self._provider_config_fingerprint = configured
         return self.provider
 
+    async def embed_queries(self, texts: List[str]) -> Optional[List[np.ndarray]]:
+        """Unit query vectors for this index, or None while it cannot be searched."""
+        if int(self.collection.count()) <= 0 or self.needs_rebuild:
+            return None
+        provider = self._provider()
+        if not self._is_compatible_with(provider.fingerprint):
+            logger.warning(
+                "文本索引 fingerprint 未知、混合或不匹配（stored=%s current=%s），等待重建",
+                sorted(self._engine_fingerprints),
+                provider.fingerprint,
+            )
+            return None
+        vectors = await provider.embed_texts(list(texts))
+        if len(vectors) != len(texts):
+            return None
+        return [normalize_embedding(vector) for vector in vectors]
+
     async def search(
         self,
         query: str,
@@ -352,21 +369,12 @@ class MetadataTextSearcher:
         filters: Optional[Dict[str, Any]] = None,
     ) -> List[SearchResult]:
         count = int(self.collection.count())
-        if count <= 0 or self.needs_rebuild:
-            return []
-        provider = self._provider()
-        if not self._is_compatible_with(provider.fingerprint):
-            logger.warning(
-                "文本索引 fingerprint 未知、混合或不匹配（stored=%s current=%s），等待重建",
-                sorted(self._engine_fingerprints),
-                provider.fingerprint,
-            )
-            return []
-        vectors = await provider.embed_texts([query])
+        vectors = await self.embed_queries([query])
         if not vectors:
             return []
+        provider = self._provider()
         raw = self.collection.query(
-            query_embeddings=[normalize_embedding(vectors[0]).tolist()],
+            query_embeddings=[vectors[0].tolist()],
             n_results=min(int(top_k), count),
             where=build_chroma_where(filters),
             include=["metadatas", "distances"],

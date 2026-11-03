@@ -20,9 +20,11 @@ logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = """你是 SoundBot 音效管理器的智能助手。
 判断用户消息是闲聊还是找音效，只返回一个 JSON 对象。
-找音效: {"type":"search","keywords":["english keyword"],"response":"简短说明"}
+找音效: {"type":"search","keywords":["grenade explosion","grenade blast"],"response":"简短说明"}
 闲聊: {"type":"chat","response":"简短回复"}
-type 只能是 search 或 chat；search 必须提供非空 keywords。"""
+type 只能是 search 或 chat；search 必须提供非空 keywords。
+keywords 是同一个需求的 1 到 3 种英文说法，最贴切的放最前面。每一项都单独搜索，
+所以每一项都要是完整的短语，不要把一个短语拆成单词，也不要加入更宽泛的说法。"""
 
 
 class IntentResult(BaseModel):
@@ -181,7 +183,7 @@ class AIChatService:
                 "content": intent.response or f"正在搜索: {query}",
             }
             results = await self._search(
-                query, top_k, threshold, project_id=bound_project
+                intent.keywords or [message], top_k, threshold, project_id=bound_project
             )
             serialized = []
             for result in results:
@@ -265,7 +267,7 @@ class AIChatService:
 
     async def _search(
         self,
-        query: str,
+        keywords: List[str],
         top_k: int,
         threshold: float,
         *,
@@ -275,14 +277,15 @@ class AIChatService:
         # would read as "nothing found".
         searcher = self.get_searcher(project_id)
         results, stats = await searcher.search_async(
-            query=query,
+            query=keywords[0],
+            alternatives=keywords[1:],
             top_k=top_k,
             min_similarity=threshold,
             use_cache=True,
         )
         logger.info(
-            "AI 搜索 '%s': project=%s count=%s cache=%s",
-            query,
+            "AI 搜索 %s: project=%s count=%s cache=%s",
+            keywords,
             self._resolve_project(project_id),
             len(results),
             stats.get("cache_hit", False),

@@ -1969,12 +1969,11 @@ async def search_audio(request: schemas.SearchRequest):
                 distance=1.0 - r.similarity,
                 metadata={
                     "project_id": project_id,
-                    "audio_score": r.metadata.get("audio_score", r.metadata.get("semantic_score", 0.0)),
+                    "audio_score": r.metadata.get("audio_score", 0.0),
                     "text_score": r.metadata.get("text_score", 0.0),
                     "keyword_score": r.metadata.get("keyword_score", 0.0),
-                    "score_weights": r.metadata.get("score_weights", {
-                        "audio": 0.55, "text": 0.30, "keyword": 0.15,
-                    }),
+                    "semantic_score": r.metadata.get("semantic_score", 0.0),
+                    "score_weights": r.metadata.get("score_weights", {}),
                 }
             ))
 
