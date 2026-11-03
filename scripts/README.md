@@ -11,6 +11,9 @@ python scripts/build.py
 # 仅清理构建输出（跨平台）
 python scripts/build.py --clean
 
+# Windows GPU 版安装包：模型和 CUDA 库放在安装包之外（用法见脚本开头）
+.venv-gpu313/Scripts/python.exe scripts/build_gpu.py --runtime-dir <外部目录>
+
 # 静态检查 PyInstaller 环境；加 --build 执行真实冻结构建
 python scripts/test_pyinstaller.py
 python scripts/test_pyinstaller.py --build

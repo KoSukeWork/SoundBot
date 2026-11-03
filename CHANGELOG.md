@@ -10,6 +10,14 @@ All notable changes to SoundBot are documented here. The format follows [Keep a 
 - Keyword search now uses a word index kept in memory instead of re-reading and scanning every file for each query. / 关键词搜索改用常驻内存的词索引，不再为每次查询重新读取并扫描全部文件。
 - AI chat treats the model's keywords as alternative wordings: a file only has to match one. / AI 对话把模型给出的关键词当作几种说法，文件命中其中一种即可。
 
+### Added / 新增
+
+- `scripts/build_gpu.py` builds a Windows installer for GPU machines that keeps the model and CUDA libraries in an external folder, so it stays under the installer size limit and upgrades leave them alone. / 新增 `scripts/build_gpu.py`，用于构建 Windows GPU 版安装包。模型和 CUDA 库放在外部目录，安装包不会超过体积上限，升级时也不会动它们。
+
+### Fixed / 修复
+
+- A backend that fails immediately at startup now shows its error on the startup window, which used to stay on "starting" forever. / 后端启动时立即失败，现在会在启动窗口显示错误；以前启动窗口会一直停在“正在启动”。
+
 ## [0.2.1-beta.3] - 2026-08-14 (Prerelease / 预发布)
 
 ### Added / 新增

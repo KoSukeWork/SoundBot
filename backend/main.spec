@@ -283,7 +283,12 @@ a = Analysis(
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
-    runtime_hooks=[],
+    # scripts/build_gpu.py moves the CUDA libraries out of the app.
+    runtime_hooks=(
+        [str(backend_dir / 'pyi_rth_external_cuda.py')]
+        if os.environ.get('SOUNDBOT_EXTERNAL_CUDA') == '1'
+        else []
+    ),
     excludes=[
         # Optional developer/cloud/media stacks that are not reachable from
         # SoundBot's local CLAP + Chroma execution path.

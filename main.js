@@ -523,6 +523,9 @@ function checkModels() {
 
 // ==================== 后端管理 ====================
 
+// backend/pyi_rth_external_cuda.py exits with this before the port handshake.
+const MISSING_GPU_LIBRARIES_EXIT_CODE = 78;
+
 /**
  * 查找可用端口（从 startPort 开始递增）
  */
@@ -623,6 +626,7 @@ async function startBackend({ paused = false } = {}) {
     // The Python process performs a final bind check and announces the actual
     // port before starting Uvicorn. Treat that handshake as authoritative so
     // a process racing for the Electron-probed port cannot split the app.
+    let missingGpuLibraries = false;
     let resolvePortHandshake;
     let portHandshakeSettled = false;
     let stdoutHandshakeBuffer = '';
@@ -669,6 +673,7 @@ async function startBackend({ paused = false } = {}) {
 
     backendProcess.on('exit', (code, signal) => {
       console.log(`[Backend] Process exited, code: ${code}, signal: ${signal}`);
+      if (code === MISSING_GPU_LIBRARIES_EXIT_CODE) missingGpuLibraries = true;
       backendProcess = null;
       backendStartupPromise = null;
       backendSecretsHydrated = false;
@@ -686,7 +691,12 @@ async function startBackend({ paused = false } = {}) {
     if (!announcedPort) {
       console.error('[Backend] ✗ Port handshake timeout');
       if (backendProcess && backendProcess.exitCode === null) backendProcess.kill();
-      return { success: false, error: '后端端口握手失败' };
+      return {
+        success: false,
+        error: missingGpuLibraries
+          ? '找不到 GPU 运行库：请把环境变量 SOUNDBOT_CUDA_DIR 设为存放 torch_cuda.dll 的文件夹，然后重新打开软件。'
+          : '后端端口握手失败'
+      };
     }
 
     const health = await waitForBackendHealth(120000);
@@ -1855,6 +1865,7 @@ function setupIpcHandlers() {
 
 // 创建启动窗口（显示加载状态）
 let splashWindow = null;
+let splashLoaded = false;
 
 function createSplashWindow() {
   splashWindow = new BrowserWindow({
@@ -1882,14 +1893,18 @@ function createSplashWindow() {
     }
   });
   splashWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  splashLoaded = false;
   splashWindow.webContents.once('did-finish-load', () => {
+    // isLoading() can still be true here, which would drop a failure reported
+    // before the page finished loading and leave the splash "starting" forever.
+    splashLoaded = true;
     applySplashState();
   });
   return splashWindow;
 }
 
 function applySplashState() {
-  if (!splashWindow || splashWindow.isDestroyed() || splashWindow.webContents.isLoading()) return;
+  if (!splashWindow || splashWindow.isDestroyed() || !splashLoaded) return;
   const payload = JSON.stringify(pendingSplashState);
   splashWindow.webContents.executeJavaScript(
     `window.setSoundBotSplashStatus(${payload})`
