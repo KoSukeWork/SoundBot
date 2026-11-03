@@ -328,12 +328,11 @@ class OptimizedAudioSearcher(AudioSearcher):
         except Exception:
             return "text-config:unknown"
 
-    def _keyword_index(self) -> KeywordIndex:
+    def _keyword_index(self, signature: Tuple[int, ...]) -> KeywordIndex:
         """This project's word index, rebuilt only when its file list changed."""
         from core.database import get_db_manager
 
         manager = get_db_manager()
-        signature = manager.get_file_list_signature(self.project_id)
         with _keyword_index_lock:
             cached = _keyword_indexes.get(self.project_id)
             if cached is not None and cached[0] == signature:
@@ -631,8 +630,14 @@ class OptimizedAudioSearcher(AudioSearcher):
             or get_embedder_fingerprint(load=False)
             or self.model_fingerprint
         )
-        self.model_fingerprint = audio_fingerprint
+
+        from core.database import get_db_manager
+
+        file_list = await asyncio.to_thread(
+            get_db_manager().get_file_list_signature, self.project_id
+        )
         cache_context = {
+            "file_list": file_list,
             "top_k": int(top_k),
             "offset": offset,
             "alternatives": list(alternatives or ()),
@@ -668,10 +673,7 @@ class OptimizedAudioSearcher(AudioSearcher):
             stats["expanded_queries"] = [variant.text for variant in variants]
 
         await report("keyword_searching", 0.3)
-        index = await asyncio.to_thread(self._keyword_index)
-
-        from core.database import get_db_manager
-
+        index = await asyncio.to_thread(self._keyword_index, file_list)
         artifact_counts = await asyncio.to_thread(
             get_db_manager().get_artifact_counts, self.project_id
         )

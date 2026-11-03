@@ -434,6 +434,35 @@ class VectorStateTests(SearchTestCase):
         self.assertEqual(results[0].filename, "Thunder.wav")
 
 
+class QueryCacheBehaviourTests(SearchTestCase):
+    async def test_repeating_a_search_is_served_from_the_cache(self):
+        self.library.add("S:/lib/a/Thunder.wav", audio=0.5, text=0.5)
+        searcher = self.searcher()
+        first, first_stats = await self.search(searcher, use_cache=True)
+        second, second_stats = await self.search(searcher, use_cache=True)
+        self.assertFalse(first_stats["cache_hit"])
+        self.assertTrue(second_stats["cache_hit"])
+        self.assertEqual(self.names(first), self.names(second))
+
+    async def test_searching_does_not_change_the_identity_the_searcher_is_kept_by(self):
+        # The factories replace a searcher whose fingerprint differs from the
+        # manifests', which threw the cache away after every search.
+        searcher = self.searcher()
+        searcher.model_fingerprint = "audio-manifest|text-manifest"
+        await self.search(searcher)
+        self.assertEqual(searcher.model_fingerprint, "audio-manifest|text-manifest")
+
+    async def test_a_new_file_ends_cached_results(self):
+        searcher = self.searcher()
+        first, _ = await self.search(searcher, min_similarity=0.15, use_cache=True)
+        self.assertEqual(self.names(first), [])
+        self.library.add("S:/lib/a/Thunder.wav", audio=0.0, text=0.0)
+        self.library.signature = (2, 2, 0)
+        second, stats = await self.search(searcher, min_similarity=0.15, use_cache=True)
+        self.assertFalse(stats["cache_hit"])
+        self.assertEqual(self.names(second), ["Thunder.wav"])
+
+
 class KeywordIndexCacheTests(SearchTestCase):
     async def test_search_stays_off_the_event_loop_and_never_loads_clap(self):
         main_thread = threading.get_ident()
