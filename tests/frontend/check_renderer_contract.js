@@ -6,13 +6,13 @@ const path = require('path');
 const vm = require('vm');
 
 const root = path.resolve(__dirname, '..', '..');
-const read = relative => fs.readFileSync(path.join(root, relative), 'utf8');
+const read = relative => fs.readFileSync(path.join(root, relative), 'utf8').replace(/\r\n/g, '\n');
 const indexHtml = read('index.html');
 const mainJs = read('main.js');
 const preloadJs = read('preload.js');
 const packageJson = JSON.parse(read('package.json'));
 const backendVersionMatch = read('backend/config.py').match(/^APP_VERSION\s*=\s*["']([^"']+)["']/m);
-const moduleNames = ['api', 'state', 'audio', 'waveform', 'search', 'projects', 'settings'];
+const moduleNames = ['api', 'state', 'audio', 'waveform', 'drag', 'search', 'projects', 'settings'];
 const moduleSources = Object.fromEntries(
   moduleNames.map(name => [name, read(`assets/renderer/${name}.js`)])
 );

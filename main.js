@@ -1838,6 +1838,18 @@ function setupIpcHandlers() {
     }
   });
 
+  ipcMain.handle('show-item-in-folder', async (event, filePath) => {
+    try {
+      if (typeof filePath !== 'string' || !filePath || !fs.existsSync(filePath)) {
+        return { success: false, error: 'File does not exist' };
+      }
+      shell.showItemInFolder(filePath);
+      return { success: true };
+    } catch (error) {
+      return { success: false, error: error.message };
+    }
+  });
+
   // 拖拽文件
   ipcMain.handle('start-drag', async (event, filePath) => {
     try {

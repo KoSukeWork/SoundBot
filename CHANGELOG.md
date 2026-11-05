@@ -13,9 +13,12 @@ All notable changes to SoundBot are documented here. The format follows [Keep a 
 ### Added / 新增
 
 - `scripts/build_gpu.py` builds a Windows installer for GPU machines that keeps the model and CUDA libraries in an external folder, so it stays under the installer size limit and upgrades leave them alone. / 新增 `scripts/build_gpu.py`，用于构建 Windows GPU 版安装包。模型和 CUDA 库放在外部目录，安装包不会超过体积上限，升级时也不会动它们。
+- Each sound list row has a button that shows its source file in the file manager. / 列表每行新增按钮，可在文件管理器中打开源文件所在位置。
 
 ### Fixed / 修复
 
+- Waveform selections now continue outside the waveform and export the clip that matches the selection, not an earlier one; export and drag failures are reported. / 波形选区现在可在移出波形时继续选择，导出的是与选区对应的片段，不会再拿到之前的片段；导出或拖拽失败时会提示。
+- Sound list rows can be dragged into external applications. / 列表条目现在可以拖入外部应用。
 - A backend that fails immediately at startup now shows its error on the startup window, which used to stay on "starting" forever. / 后端启动时立即失败，现在会在启动窗口显示错误；以前启动窗口会一直停在“正在启动”。
 
 ## [0.2.1-beta.3] - 2026-08-14 (Prerelease / 预发布)

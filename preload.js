@@ -122,6 +122,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // 原生拖拽导出（用于拖拽文件到 DAW）
   startDrag: (filePath) => ipcRenderer.invoke('start-drag', filePath),
+  showItemInFolder: (filePath) => ipcRenderer.invoke('show-item-in-folder', filePath),
 
   // 后端 API（与 FastAPI 服务通信；失败时 Promise 会 reject，并保留结构化错误字段）
   backendAPI: {

@@ -18,6 +18,7 @@
     <script src="./assets/renderer/state.js"></script>
     <script src="./assets/renderer/audio.js"></script>
     <script src="./assets/renderer/waveform.js"></script>
+    <script src="./assets/renderer/drag.js"></script>
     <script src="./assets/renderer/search.js"></script>
     <script src="./assets/renderer/projects.js"></script>
     <script src="./assets/renderer/settings.js"></script>
@@ -312,7 +313,7 @@
                 <div class="w-32 flex justify-center" data-i18n="sound.waveform">波形</div>
                 <div class="flex-1 min-w-0" data-i18n="sound.filename">文件名</div>
                 <div class="w-24 text-right" data-i18n="sound.duration">时长</div>
-                <div class="w-16 flex justify-center" data-i18n="sound.action">操作</div>
+                <div class="w-20 flex justify-center" data-i18n="sound.action">操作</div>
             </div>
             <div class="flex-1 overflow-y-auto" id="soundList"></div>
         </main>
@@ -511,6 +512,7 @@
         const rendererState = rendererModules.state;
         const rendererAudio = rendererModules.audio;
         const rendererWaveform = rendererModules.waveform;
+        const rendererDrag = rendererModules.drag;
         const rendererSearch = rendererModules.search;
         const rendererProjects = rendererModules.projects;
         const rendererSettings = rendererModules.settings;
@@ -712,8 +714,8 @@
         let waveformZoomLevel = 1.0;           // 当前缩放级别 (1.0 = 100%)
         let waveformScrollOffset = 0;          // 水平滚动偏移量
         let isDraggingTimeline = false;        // 是否正在拖动时间条
-        let selectionStart = null;              // 选区起始时间 (秒)
-        let selectionEnd = null;                // 选区结束时间 (秒)
+        let selectionStart = null;              // Selection start time (ms)
+        let selectionEnd = null;                // Selection end time (ms)
         let isSelecting = false;                // 是否正在框选
         let selectionStartX = 0;                 // 选区起始X坐标
 
@@ -1728,6 +1730,22 @@
             renderSoundList(document.getElementById('searchInput').value, filtered);
         }
 
+        function startFileDrag(event, filePath) {
+            return rendererDrag.startFileDrag(event, filePath, {
+                startDrag: window.electronAPI?.startDrag,
+                notifyFailure: () => showNotification(i18n.t('drag.failed'), 'error')
+            });
+        }
+
+        async function revealSoundFile(filePath) {
+            try {
+                const result = await window.electronAPI?.showItemInFolder?.(filePath);
+                if (!result?.success) throw new Error('Unable to reveal file');
+            } catch (error) {
+                showNotification(i18n.t('sound.reveal.failed'), 'error');
+            }
+        }
+
         // ==================== SOUND LIST ====================
         function renderSoundList(filter = '', sounds = soundData) {
             const container = document.getElementById('soundList');
@@ -1763,27 +1781,15 @@
                 row.dataset.id = sound.id;
                 row.draggable = true;
 
-                // 拖拽事件
-                row.addEventListener('dragstart', (e) => {
-                    e.dataTransfer.setData('text/plain', sound.filePath || '');
-                    e.dataTransfer.setData('text/uri-list', sound.filePath ? 'file://' + sound.filePath : '');
-                    e.dataTransfer.effectAllowed = 'copy';
-                    
-                    // 如果有 filePath，设置为拖拽的文件
-                    if (sound.filePath) {
-                        // 尝试设置文件
-                        try {
-                            e.dataTransfer.setData('application/x-moz-file', sound.filePath);
-                        } catch (err) {}
-                    }
-                    
-                    row.style.opacity = '0.5';
+                row.addEventListener('dragstart', (event) => {
+                    const started = startFileDrag(event, sound.filePath);
+                    if (started && !window.electronAPI?.startDrag) row.style.opacity = '0.5';
                 });
-                
+
                 row.addEventListener('dragend', () => {
                     row.style.opacity = '1';
                 });
-                
+
                 // 根据文件格式选择图标
                 const fileExt = (sound.name || '').split('.').pop()?.toLowerCase() || '';
                 const formatIcons = {
@@ -1835,10 +1841,14 @@
                         ` : ''}
                     </div>
                     <div class="w-24 text-right text-sm opacity-70 font-mono">${formatTime(sound.duration)}</div>
-                    <div class="w-16 flex justify-center">
+                    <div class="w-20 flex justify-center gap-1">
                         <button class="play-sound-btn w-7 h-7 rounded-full border flex items-center justify-center transition-all hover:scale-110" data-id="${sound.id}" data-icon="${isCurrent && isPlaying ? 'pause' : 'play'}"
                                 style="border-color: var(--border-color);">
                             <i data-lucide="${isCurrent && isPlaying ? 'pause' : 'play'}" class="w-3.5 h-3.5"></i>
+                        </button>
+                        <button class="reveal-sound-btn w-7 h-7 rounded-full border flex items-center justify-center transition-all hover:scale-110"
+                                style="border-color: var(--border-color);" title="${escapeHtml(i18n.t('sound.reveal'))}" data-i18n-title="sound.reveal">
+                            <i data-lucide="folder-open" class="w-3.5 h-3.5"></i>
                         </button>
                     </div>
                 `;
@@ -1852,6 +1862,8 @@
                             selectedSounds.delete(sound.id);
                         }
                         row.classList.toggle('selected', checkbox.checked);
+                    } else if (e.target.closest('.reveal-sound-btn')) {
+                        if (e.detail <= 1) revealSoundFile(sound.filePath);
                     } else if (e.target.closest('.play-sound-btn')) {
                         if (currentSound && currentSound.id === sound.id) {
                             playSound(sound);
@@ -1867,7 +1879,7 @@
 
                 // 关闭自动播放时，双击条目播放
                 row.addEventListener('dblclick', (e) => {
-                    if (autoPlayOnSelect || e.target.closest('.sound-checkbox, .play-sound-btn')) return;
+                    if (autoPlayOnSelect || e.target.closest('.sound-checkbox, .play-sound-btn, .reveal-sound-btn')) return;
                     selectAndPlaySound(sound);
                 });
 
@@ -5088,6 +5100,10 @@
 
             // 点击波形跳转播放位置
             document.getElementById('mainWaveform').addEventListener('click', (e) => {
+                if (wasSelecting) {
+                    wasSelecting = false;
+                    return;
+                }
                 if (!currentSound) return;
                 const canvas = document.getElementById('mainWaveform');
                 const waveContainer = document.getElementById('waveformContainer');
@@ -5119,150 +5135,79 @@
             // ==================== 区域选择功能 ====================
             const waveformCanvas = document.getElementById('mainWaveform');
 
-            // 用于区分点击和拖拽
             let mouseDownX = 0;
-            let mouseDownTime = 0;
-            let wasSelecting = false;  // 标记是否发生过拖拽框选
-            let mouseStartedInDragHandle = false;  // 标记鼠标是否在dragHandle区域按下
-            const DRAG_THRESHOLD = 10; // 移动超过10像素视为拖拽
+            let activePointerId = null;
+            let selectionSound = null;
+            let wasSelecting = false;
+            const DRAG_THRESHOLD = 10;
 
-            // 左键按下 - 记录位置和时间
-            waveformCanvas.addEventListener('mousedown', (e) => {
-                if (!currentSound) return;
-
-                if (e.button === 0) {
-                    // 检查是否点击在dragHandle区域
-                    const dragHandle = document.getElementById('dragHandle');
-                    if (dragHandle && !dragHandle.classList.contains('hidden')) {
-                        const handleRect = dragHandle.getBoundingClientRect();
-                        // 判断点击是否在dragHandle Y轴范围内
-                        if (e.clientY >= handleRect.top && e.clientY <= handleRect.bottom) {
-                            mouseStartedInDragHandle = true;
-                            return;
-                        }
-                    }
-                    mouseStartedInDragHandle = false;
-
-                    mouseDownX = e.clientX;
-                    mouseDownTime = Date.now();
-                    wasSelecting = false;
-                }
+            waveformCanvas.addEventListener('pointerdown', (event) => {
+                if (!currentSound || event.button !== 0 || event.shiftKey) return;
+                activePointerId = event.pointerId;
+                selectionSound = currentSound;
+                mouseDownX = event.clientX;
+                wasSelecting = false;
+                const rect = waveformCanvas.getBoundingClientRect();
+                const totalWidth = rect.width * waveformZoomLevel;
+                selectionStartX = Math.max(0, Math.min(totalWidth, event.clientX - rect.left + waveformScrollOffset));
+                waveformCanvas.setPointerCapture(event.pointerId);
             });
 
-            // 鼠标移动 - 拖拽时开始框选
-            waveformCanvas.addEventListener('mousemove', (e) => {
-                if (!currentSound) return;
-
-                // 检查是否是拖拽（按住左键移动超过阈值）
-                if (e.buttons === 1) {  // 左键按住
-                    // 根据需求，鼠标移动到dragHandle区域时选区操作不中断
-                    // 只有当鼠标确实在dragHandle区域内按下时才不处理选区
-                    if (mouseStartedInDragHandle) {
-                        // 完全移除对当前鼠标位置的检查，确保选区操作不会被中断
-                        return;
-                    }
-
-                    const deltaX = Math.abs(e.clientX - mouseDownX);
-
-                    // 如果移动超过阈值，开始框选
-                    if (deltaX > DRAG_THRESHOLD) {
-                        e.preventDefault();
-
-                        // 只有第一次进入拖拽时才清除之前的选区
-                        if (!isSelecting) {
-                            isSelecting = true;
-                            wasSelecting = true;
-                            const rect = waveformCanvas.getBoundingClientRect();
-                            selectionStartX = mouseDownX - rect.left + waveformScrollOffset;
-                            // 清除之前的选区
-                            selectionStart = null;
-                            selectionEnd = null;
-                            updateSelectionInfo(null, null);
-                        }
-
-                        const rect = waveformCanvas.getBoundingClientRect();
-                        const currentX = e.clientX - rect.left + waveformScrollOffset;
-                        const startX = Math.min(selectionStartX, currentX);
-                        const endX = Math.max(selectionStartX, currentX);
-
-                        // 转换为时间
-                        const logicalCanvasWidth = waveformCanvas.getBoundingClientRect().width;
-                        const startProgress = startX / (logicalCanvasWidth * waveformZoomLevel);
-                        const endProgress = endX / (logicalCanvasWidth * waveformZoomLevel);
-
-                        selectionStart = Math.max(0, startProgress * currentSound.duration);
-                        selectionEnd = Math.min(currentSound.duration, endProgress * currentSound.duration);
-
-                        // 实时更新显示
-                        updateSelectionInfo(selectionStart, selectionEnd);
-                        requestAnimationFrame(() => drawMainWaveform());
-                    }
+            function updatePointerSelection(event) {
+                if (activePointerId !== event.pointerId || currentSound !== selectionSound) return;
+                if (Math.abs(event.clientX - mouseDownX) <= DRAG_THRESHOLD && !isSelecting) return;
+                event.preventDefault();
+                if (!isSelecting) {
+                    isSelecting = true;
+                    wasSelecting = true;
+                    clipController.invalidate();
+                    selectionStart = null;
+                    selectionEnd = null;
+                    updateSelectionInfo(null, null);
                 }
-            });
+                const rect = waveformCanvas.getBoundingClientRect();
+                const totalWidth = rect.width * waveformZoomLevel;
+                if (!totalWidth) return;
+                const currentX = Math.max(0, Math.min(totalWidth, event.clientX - rect.left + waveformScrollOffset));
+                selectionStart = Math.min(selectionStartX, currentX) / totalWidth * currentSound.duration;
+                selectionEnd = Math.max(selectionStartX, currentX) / totalWidth * currentSound.duration;
+                updateSelectionInfo(selectionStart, selectionEnd);
+                requestAnimationFrame(() => drawMainWaveform());
+            }
 
-            // 鼠标松开 - 判断是点击还是拖拽
-            waveformCanvas.addEventListener('mouseup', (e) => {
-                if (!currentSound) return;
-
-                // 重置dragHandle标记
-                mouseStartedInDragHandle = false;
-
-                if (e.button === 0) {
-                    const deltaX = Math.abs(e.clientX - mouseDownX);
-                    const deltaTime = Date.now() - mouseDownTime;
-
-                    if (isSelecting) {
-                        // 拖拽结束
-                        isSelecting = false;
-
-                        // 调试：确认选区数据（选区在波形显示上是以毫秒存储，但显示时/1000转为秒）
-                        console.log("选区开始:", selectionStart, "毫秒");
-                        console.log("选区结束:", selectionEnd, "毫秒");
-                        console.log("选区开始:", selectionStart / 1000, "秒");
-                        console.log("选区结束:", selectionEnd / 1000, "秒");
-
-                        // 移除选区最小限制，允许单线选区
-                        // 即使选区很小也保持有效选择
-                        requestAnimationFrame(() => drawMainWaveform());
-                        
-                        // 选区完成后预生成临时文件
-                        if (selectionStart !== null && selectionEnd !== null) {
-                            pregenerateClip();
-                        }
-                    } else if (deltaX <= DRAG_THRESHOLD && deltaTime < 300) {
-                        // 点击（移动少且时间短）- 定位播放头
-                        const rect = waveformCanvas.getBoundingClientRect();
-                        const clickX = e.clientX - rect.left + waveformScrollOffset;
-                        const logicalCanvasWidth = waveformCanvas.getBoundingClientRect().width;
-                        const progress = clickX / (logicalCanvasWidth * waveformZoomLevel);
-                        // 转换为秒（duration 是毫秒，audioPlayer.currentTime 是秒）
-                        const clickTime = Math.max(0, Math.min(currentSound.duration / 1000, progress * (currentSound.duration / 1000)));
-
-                        audioPlayer.currentTime = clickTime;
-                        updatePlaybackUI();
-                        drawMainWaveform();
-                    }
+            function finishPointerSelection(event) {
+                if (activePointerId === null || (event?.pointerId != null && event.pointerId !== activePointerId)) return;
+                const pointerId = activePointerId;
+                activePointerId = null;
+                if (waveformCanvas.hasPointerCapture(pointerId)) waveformCanvas.releasePointerCapture(pointerId);
+                if (isSelecting) {
+                    isSelecting = false;
+                    requestAnimationFrame(() => drawMainWaveform());
+                    if (currentSound === selectionSound && selectionStart < selectionEnd) clipController.prepare();
                 }
+                selectionSound = null;
+            }
+
+            window.addEventListener('pointermove', (event) => {
+                if (event.buttons & 1) updatePointerSelection(event);
+                else if (event.pointerId === activePointerId) finishPointerSelection(event);
             });
+            window.addEventListener('pointerup', (event) => {
+                if (event.button !== 0) return;
+                updatePointerSelection(event);
+                finishPointerSelection(event);
+            });
+            waveformCanvas.addEventListener('pointercancel', finishPointerSelection);
+            waveformCanvas.addEventListener('lostpointercapture', finishPointerSelection);
+            window.addEventListener('blur', () => finishPointerSelection());
 
-            // 双击清除选区
-            waveformCanvas.addEventListener('dblclick', (e) => {
+            waveformCanvas.addEventListener('dblclick', () => {
                 if (!currentSound) return;
-
+                clipController.invalidate();
                 selectionStart = null;
                 selectionEnd = null;
                 updateSelectionInfo(null, null);
                 requestAnimationFrame(() => drawMainWaveform());
-            });
-
-            // 鼠标离开时结束框选
-            waveformCanvas.addEventListener('mouseleave', () => {
-                if (isSelecting) {
-                    isSelecting = false;
-                    // 移除选区最小限制，允许单线选区
-                    // 即使选区很小也保持有效选择
-                    requestAnimationFrame(() => drawMainWaveform());
-                }
             });
 
             // 选区信息更新函数
@@ -5293,140 +5238,50 @@
                 }
             }
 
-            // ==================== 拖拽导出功能（原生拖拽到DAW）====================
-            let pendingDragPath = null;
-            let isGeneratingClip = false;
-            let clipGenerationPromise = null;
-            let lastSelectionKey = null;  // 用于判断选区是否变化
-
-            // 预生成临时文件函数
-            async function pregenerateClip() {
-                if (!currentSound || selectionStart === null || selectionEnd === null) {
-                    return;
-                }
-                
-                // 如果正在生成中，等待完成
-                if (isGeneratingClip && clipGenerationPromise) {
-                    console.log('[拖拽] 等待正在进行的生成...');
-                    await clipGenerationPromise;
-                    return;
-                }
-                
-                const startSec = selectionStart / 1000;
-                const endSec = selectionEnd / 1000;
-                const filePath = currentSound.path || currentSound.filePath;
-                const selectionKey = `${filePath}_${startSec}_${endSec}`;
-                
-                // 如果选区没变且已有文件，跳过
-                if (selectionKey === lastSelectionKey && pendingDragPath) {
-                    console.log('[拖拽] 选区未变化，跳过生成');
-                    return;
-                }
-                
-                lastSelectionKey = selectionKey;
-                const clipDuration = endSec - startSec;
-                console.log('[拖拽] 预生成临时文件，时长:', clipDuration.toFixed(2), '秒');
-                
-                // 显示生成中状态
-                const dragHandleText = document.getElementById('dragHandleText');
-                if (dragHandleText) {
-                    dragHandleText.textContent = '生成中...';
-                }
-                
-                isGeneratingClip = true;
-                
-                clipGenerationPromise = (async () => {
-                    try {
-                        let result;
-                        if (window.electronAPI && window.electronAPI.backendAPI) {
-                            result = await window.electronAPI.backendAPI.exportClip(filePath, startSec, endSec);
-                        } else {
-                            const response = await rendererApi.fetch('/api/export/clip', {
-                                method: 'POST',
-                                headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({ path: filePath, start: startSec, end: endSec, temp_file: true })
-                            });
-                            result = await response.json();
-                        }
-
-                        if (result && result.success && result.output_path) {
-                            pendingDragPath = result.output_path;
-                            console.log('[拖拽] 文件已生成:', pendingDragPath);
-                            
-                            // 恢复拖拽文字
-                            if (dragHandleText) {
-                                dragHandleText.textContent = i18n.t('player.drag.export');
-                            }
-                            
-                            return true;
-                        } else {
-                            console.error('[拖拽] 失败:', result?.message || result?.detail || result?.error || '未知错误', result);
-                            if (dragHandleText) {
-                                dragHandleText.textContent = i18n.t('player.drag.failed');
-                            }
-                            return false;
-                        }
-                    } catch (error) {
-                        console.error('[拖拽] 异常:', error);
-                        if (dragHandleText) {
-                            dragHandleText.textContent = i18n.t('player.drag.failed');
-                        }
-                        return false;
-                    } finally {
-                        isGeneratingClip = false;
+            // Prepare only the clip corresponding to the current selection.
+            const clipController = rendererDrag.createClipController({
+                getSelection: () => currentSound && selectionStart !== null && selectionEnd !== null ? {
+                    filePath: currentSound.path || currentSound.filePath,
+                    start: selectionStart / 1000,
+                    end: selectionEnd / 1000
+                } : null,
+                generateClip: async ({ filePath, start, end }) => {
+                    if (window.electronAPI?.backendAPI) {
+                        return window.electronAPI.backendAPI.exportClip(filePath, start, end);
                     }
-                })();
-                
-                await clipGenerationPromise;
-            }
+                    const response = await rendererApi.fetch('/api/export/clip', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ path: filePath, start, end, temp_file: true })
+                    });
+                    if (!response.ok) throw new Error('Clip generation failed');
+                    return response.json();
+                },
+                onState: (state, error) => {
+                    const text = document.getElementById('dragHandleText');
+                    if (text) text.textContent = i18n.t(state === 'generating' ? 'player.drag.generating'
+                        : state === 'failed' ? 'player.drag.failed' : 'player.drag.export');
+                    if (state === 'failed') {
+                        console.error('[Drag] Clip generation failed:', error);
+                        showNotification(i18n.t('player.drag.generate.error'), 'error');
+                    }
+                }
+            });
 
             if (dragHandle) {
-                // 使用 HTML5 原生拖拽 API
-                dragHandle.setAttribute('draggable', 'true');
-                
-                // dragstart: 在拖拽开始时同步设置数据
-                dragHandle.addEventListener('dragstart', (e) => {
-                    console.log('[拖拽] dragstart 触发');
-                    
-                    if (!pendingDragPath) {
-                        console.log('[拖拽] 文件尚未生成，取消拖拽');
-                        e.preventDefault();
+                dragHandle.addEventListener('dragstart', (event) => {
+                    const filePath = clipController.getReadyPath();
+                    if (!filePath) {
+                        event.preventDefault();
+                        showNotification(i18n.t('player.drag.wait'), 'info');
+                        clipController.prepare();
                         return;
                     }
-                    
-                    // 使用 Electron 的拖拽 API
-                    if (window.electronAPI && window.electronAPI.startDrag) {
-                        e.preventDefault();
-                        window.electronAPI.startDrag(pendingDragPath);
-                        console.log('[拖拽] Electron startDrag 调用:', pendingDragPath);
-                    } else {
-                        // 浏览器环境：设置拖拽数据
-                        e.dataTransfer.setData('text/plain', pendingDragPath);
-                        e.dataTransfer.setData('text/uri-list', 'file://' + pendingDragPath);
-                        e.dataTransfer.effectAllowed = 'copy';
-                        console.log('[拖拽] 浏览器拖拽数据已设置');
-                    }
-                });
-                
-                // mousedown: 检查文件是否已生成
-                dragHandle.addEventListener('mousedown', async (e) => {
-                    if (e.button !== 0) return;
-                    if (!currentSound || selectionStart === null || selectionEnd === null) {
-                        return;
-                    }
-                    
-                    // 如果还没有文件，立即开始生成
-                    if (!pendingDragPath && !isGeneratingClip) {
-                        await pregenerateClip();
-                    }
+                    startFileDrag(event, filePath);
                 });
 
-                // dragend: 拖拽结束清理
-                dragHandle.addEventListener('dragend', (e) => {
-                    console.log('[拖拽] dragend');
-                    pendingDragPath = null;
-                    clipGenerationPromise = null;
-                    lastSelectionKey = null;
+                dragHandle.addEventListener('mousedown', (event) => {
+                    if (event.button === 0 && !clipController.getReadyPath()) clipController.prepare();
                 });
             }
 

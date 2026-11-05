@@ -100,6 +100,10 @@ const i18n = {
             'player.zoom.reset': '重置缩放',
             'player.drag.export': '拖拽导出',
             'player.drag.failed': '生成失败',
+            'player.drag.generating': '生成中...',
+            'player.drag.generate.error': '选区导出文件生成失败，请重试',
+            'player.drag.wait': '导出文件正在准备，请稍后重试',
+            'drag.failed': '拖拽失败，请检查文件后重试',
             
             // 音效列表
             'sound.list.title': '音效列表',
@@ -118,6 +122,8 @@ const i18n = {
             'sound.waveform': '波形',
             'sound.filename': '文件名',
             'sound.action': '操作',
+            'sound.reveal': '打开文件所在位置',
+            'sound.reveal.failed': '无法打开文件所在位置，请检查文件是否存在',
             
             // 文件夹
             'folder.title': '文件夹',
@@ -368,6 +374,10 @@ const i18n = {
             'player.zoom.reset': 'Reset Zoom',
             'player.drag.export': 'Drag to Export',
             'player.drag.failed': 'Generation Failed',
+            'player.drag.generating': 'Preparing...',
+            'player.drag.generate.error': 'Could not prepare the selected clip. Please try again.',
+            'player.drag.wait': 'Preparing the clip. Please try again shortly.',
+            'drag.failed': 'Could not start dragging. Check the file and try again.',
             
             // Sound list
             'sound.list.title': 'Sound List',
@@ -386,6 +396,8 @@ const i18n = {
             'sound.waveform': 'Waveform',
             'sound.filename': 'Filename',
             'sound.action': 'Action',
+            'sound.reveal': 'Show in folder',
+            'sound.reveal.failed': 'Could not show the file. Check that it exists.',
             
             // Folders
             'folder.title': 'Folders',
