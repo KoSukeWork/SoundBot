@@ -171,7 +171,7 @@ DEBUG = os.getenv("DEBUG", "false").lower() == "true"
 # ==================== 服务器配置 ====================
 
 HOST = "127.0.0.1"
-PORT = int(os.getenv("SOUNDBOT_PORT", "8000"))
+PORT = int(os.getenv("SOUNDBOT_PORT", "43817"))
 API_PREFIX = "/api/v1"
 
 # ==================== CORS 配置 ====================

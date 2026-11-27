@@ -33,7 +33,7 @@ let mainWindow;
 let backendProcess = null;
 let backendStartupPromise = null;
 let ipcHandlersInitialized = false;
-let backendPort = Number(process.env.SOUNDBOT_PORT || 8000);
+let backendPort = Number(process.env.SOUNDBOT_PORT || 43817);
 let backendOrigin = `http://127.0.0.1:${backendPort}`;
 let backendWsOrigin = `ws://127.0.0.1:${backendPort}`;
 let apiBaseUrl = `${backendOrigin}/api/v1`;
