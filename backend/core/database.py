@@ -1634,42 +1634,46 @@ class DatabaseManager:
                 raise
             return False
 
-    def update_tags(self, path: str, tags: List[str], project_id: str = None) -> bool:
+    def update_tags(
+        self, path: str, tags: List[str], project_id: str = None, *, file_uuid: str = None,
+    ) -> bool:
         """
         更新文件标签
 
         Args:
             path: 文件路径
             tags: 标签列表
+            file_uuid: 已定位的文件 ID，优先于路径，避免符号链接变化导致更新其他文件
 
         Returns:
             是否成功
         """
         try:
             tags_json = json.dumps(tags)
-            canonical_path = canonicalize_path(path)
+            if file_uuid is not None:
+                match = "file_uuid = ?"
+                params = [file_uuid]
+            else:
+                match = "canonical_path = ?"
+                params = [canonicalize_path(path)]
+            if project_id:
+                match += " AND project_id = ?"
+                params.append(project_id)
             now = datetime.now().isoformat()
             with self.get_cursor() as cursor:
-                if project_id:
-                    cursor.execute("""
-                        UPDATE files SET tags = ?, updated_at = ?
-                        WHERE canonical_path = ? AND project_id = ?
-                    """, (tags_json, now, canonical_path, project_id))
-                else:
-                    cursor.execute("""
-                        UPDATE files SET tags = ?, updated_at = ?
-                        WHERE canonical_path = ?
-                    """, (tags_json, now, canonical_path))
+                cursor.execute(
+                    f"UPDATE files SET tags = ?, updated_at = ? WHERE {match}",
+                    (tags_json, now, *params),
+                )
                 changed = cursor.rowcount > 0
                 if changed:
-                    cursor.execute("""
+                    cursor.execute(f"""
                         UPDATE file_artifacts SET state='stale', error_code=NULL,
                             error_message=NULL, updated_at=?
                         WHERE kind='text_vector' AND file_uuid IN (
-                            SELECT file_uuid FROM files
-                            WHERE canonical_path=? AND (? IS NULL OR project_id=?)
+                            SELECT file_uuid FROM files WHERE {match}
                         )
-                    """, (now, canonical_path, project_id, project_id))
+                    """, (now, *params))
             return changed
         except Exception as e:
             _get_logger().error(f"更新标签失败 {path}: {e}")

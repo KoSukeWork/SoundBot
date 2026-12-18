@@ -9,6 +9,7 @@ chromadb==1.5.5
 fastapi==0.135.1
 httpx==0.28.1
 jieba==0.42.1
+mcp==1.30.0
 mutagen==1.47.0
 numpy==2.4.3
 pydantic==2.12.5

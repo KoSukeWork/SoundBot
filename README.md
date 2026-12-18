@@ -70,6 +70,22 @@ SoundBot 使用 Electron 提供桌面界面，以 FastAPI、SQLite、PyAV 和 Ch
 4. 安装包内置 CLAP 模型并启用语义音频搜索；索引状态页可执行“修复缺失项”或非破坏性的“完整重建”。
 5. AI 助手不可用时，查询会自动回退到本地双索引与关键词搜索。
 
+### 用 Codex 连接音效库（MCP）
+
+当前源码提供本机 stdio 服务。安装下方开发环境的 Python 依赖后，在仓库根目录执行一次注册。Windows PowerShell 示例
+
+```powershell
+codex mcp add soundbot -- "$PWD\.venv\Scripts\python.exe" "$PWD\backend\soundbot_mcp.py"
+```
+
+macOS 可执行 `codex mcp add soundbot -- "$PWD/.venv/bin/python" "$PWD/backend/soundbot_mcp.py"`。使用本分支构建的安装包时，也可以直接将客户端的命令设为应用资源目录下的 `backend/soundbot-backend/soundbot-backend.exe`（macOS 去掉 `.exe`），参数为 `["--mcp"]`。
+
+新开 Codex 会话后，可以说「在默认工程里找 5 条一秒以内的 whoosh，给我文件路径」，或「给第二条加上『技能释放』标签，导出前 0.3 秒并在末尾淡出 0.05 秒」。
+
+- `list_projects`、`get_sound`、`get_job` 和 `search_sounds` 支持离线只读查询。搜索留空可分页浏览，`keyword` 按路径、文件名和标签匹配，默认 `auto` 优先调用运行中的桌面搜索。结果中的 `file_id` 与 `project_id` 配合使用。
+- 打开同一数据目录的 SoundBot 后，`create_project` 新建工程，`import_sounds` 导入绝对路径指向的文件或目录，`update_sound_tags` 追加、移除或替换标签，`export_clip` 将选段另存为临时 WAV。标签编辑需要本分支的桌面后端。导入和标签索引进度可用返回的 `job_id` 查询。
+- 服务跟随 SoundBot 的数据目录设置和实际端口，默认访问 `127.0.0.1:43817`。使用自定义环境时，请给 MCP 进程传入相同的 `SOUNDBOT_USER_DATA_DIR`、`SOUNDBOT_DATA_DIR` 或 `SOUNDBOT_PORT`。客户端会收到查询返回的本地路径和元数据。
+
 ***
 
 ## 🖥️ 支持平台

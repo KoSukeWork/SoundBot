@@ -83,6 +83,11 @@ class TagsRequest(BaseModel):
     tags: List[str] = Field(default_factory=list, max_length=500)
 
 
+class TagEditRequest(BaseModel):
+    mode: Literal["add", "remove", "replace"] = "add"
+    tags: List[str] = Field(max_length=500)
+
+
 class WaveformBatchRequest(BaseModel):
     """可见文件波形批量请求。"""
     file_ids: List[str] = Field(..., min_length=1, max_length=100)

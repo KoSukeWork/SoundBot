@@ -37,6 +37,7 @@ block_cipher = None
 
 # ==================== 本地模块数据文件 ====================
 datas = []
+datas += copy_metadata('mcp')
 
 audio_capabilities = project_root / 'config' / 'audio_capabilities.json'
 if not audio_capabilities.is_file():

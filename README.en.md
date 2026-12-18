@@ -70,6 +70,22 @@ The current source version is **v0.2.1-beta.3 (prerelease)**. This release fixes
 4. The installer bundles CLAP and enables semantic audio search. The index-status view can Repair missing items or perform a non-destructive Full rebuild.
 5. If the AI assistant is unavailable, the query automatically falls back to local dual-index and keyword search.
 
+### Connect Codex to the library over MCP
+
+Install the Python development dependencies below and register the local stdio server once from the repository root. On Windows, run this in PowerShell.
+
+```powershell
+codex mcp add soundbot -- "$PWD\.venv\Scripts\python.exe" "$PWD\backend\soundbot_mcp.py"
+```
+
+On macOS, run `codex mcp add soundbot -- "$PWD/.venv/bin/python" "$PWD/backend/soundbot_mcp.py"`. For a desktop build from this branch, clients can also launch `backend/soundbot-backend/soundbot-backend.exe` under the app's resources directory (omit `.exe` on macOS) with arguments `["--mcp"]`.
+
+Start a new Codex session and try “Find five whooshes under one second in the default project and give me the paths.”
+
+- `list_projects`, `get_sound`, `get_job` and `search_sounds` work offline through read-only queries. Leave the query empty to browse pages. The `keyword` mode matches paths, filenames and tags. The default `auto` mode uses desktop search when available. Use the returned `file_id` with its `project_id`.
+- With SoundBot running on the same library, use `create_project`, `import_sounds` (absolute file or folder paths), `update_sound_tags` (add, remove or replace) and `export_clip` (new temporary WAV with optional fades). Tag edits require the desktop backend from this branch. Track imports and tag indexing with the returned `job_id`.
+- The server follows the saved data directory and active backend port, defaulting to `127.0.0.1:43817`. Pass matching `SOUNDBOT_USER_DATA_DIR`, `SOUNDBOT_DATA_DIR` or `SOUNDBOT_PORT` overrides to the MCP process when applicable. Query results share local paths and metadata with the client.
+
 ***
 
 ## 🖥️ Supported platforms

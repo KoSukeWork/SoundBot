@@ -26,6 +26,12 @@ if __name__ == '__main__':
 if __name__ == '__main__' and '--storage-tool' in sys.argv:
     from core.data_migration import cli as storage_cli
     raise SystemExit(storage_cli(sys.argv[sys.argv.index('--storage-tool') + 1:]))
+if __name__ == '__main__' and sys.argv[1:] == ['--mcp']:
+    # Only the MCP transport may write to stdout. Skip the desktop runtime,
+    # including its storage lock, model loading and index recovery.
+    from soundbot_mcp import server
+    server.run(transport="stdio")
+    raise SystemExit(0)
 
 import os
 import re
@@ -345,7 +351,7 @@ async def _application_lifespan(app: FastAPI):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     from core.storage_paths import storage_locks
-    from core.data_migration import PENDING, MOVED
+    from core.data_migration import PENDING, MOVED, atomic_bytes
     user, data = config.get_user_data_dir(), config.get_data_dir()
     with storage_locks(user, data):
         if (user / PENDING).exists():
@@ -353,7 +359,22 @@ async def lifespan(app: FastAPI):
         if (data / MOVED).exists():
             raise RuntimeError('This data directory was migrated; use its new location')
         async with _application_lifespan(app):
-            yield
+            # Electron and the backend can both choose a different free port.
+            # The userData lock gives this process sole ownership of the hint.
+            hint = user / "backend.port"
+            if _uvicorn_server is not None:
+                try:
+                    atomic_bytes(hint, str(_uvicorn_server.config.port).encode("ascii"))
+                except OSError as exc:
+                    logger.warning(f"无法记录后端端口: {exc}")
+            try:
+                yield
+            finally:
+                if _uvicorn_server is not None:
+                    try:
+                        hint.unlink(missing_ok=True)
+                    except OSError as exc:
+                        logger.warning(f"无法清除后端端口记录: {exc}")
 
 
 # 创建 FastAPI 应用
@@ -1755,31 +1776,89 @@ async def update_file_tags(
     - **path**: URL 编码的文件路径
     - **tags**: 新的标签列表
     """
-    file_path = path
     tags = payload.tags if isinstance(payload, schemas.TagsRequest) else payload
+    project_id = getattr(config, 'CURRENT_PROJECT_ID', 'default')
+    return await _update_tags(project_id, background_tasks, tags, path=path)
+
+
+@app.patch("/api/v1/projects/{project_id}/files/{file_id}/tags")
+async def update_project_file_tags(
+    project_id: str,
+    file_id: str,
+    payload: schemas.TagEditRequest,
+    background_tasks: BackgroundTasks,
+):
+    if not is_safe_project_id(project_id):
+        raise SoundBotAPIError("invalid_project_id", "工程 ID 非法", status_code=400)
+    return await _update_tags(
+        project_id, background_tasks, payload.tags, file_id=file_id, mode=payload.mode,
+    )
+
+
+async def _update_tags(
+    project_id: str,
+    background_tasks: BackgroundTasks,
+    tags: List[str],
+    *,
+    path: Optional[str] = None,
+    file_id: Optional[str] = None,
+    mode: str = "replace",
+):
+    from core.ai_chat_service import reset_ai_chat_service
 
     db_manager = get_db_manager()
-    current_project_id = getattr(config, 'CURRENT_PROJECT_ID', 'default')
-    if current_project_id in _projects_deleting:
-        raise SoundBotAPIError("project_deleting", "工程正在删除", status_code=409)
-    async with _get_project_index_lock(current_project_id):
-        success = db_manager.update_tags(file_path, tags, current_project_id)
+    async with _get_project_index_lock(project_id):
+        if project_id in _projects_deleting:
+            raise SoundBotAPIError("project_deleting", "工程正在删除", status_code=409)
+        with db_manager.transaction():
+            if file_id is not None:
+                record = db_manager.get_file_by_uuid(file_id, project_id)
+            else:
+                record = db_manager.get_file(path, project_id)
+            if not record:
+                raise SoundBotAPIError("file_not_found", "工程中没有此音效", status_code=404)
+            previous = record.get_tags()
+            if mode == "add":
+                tags = list(dict.fromkeys([*previous, *tags]))
+            elif mode == "remove":
+                tags = [tag for tag in previous if tag not in tags]
+            if file_id is not None and tags == previous:
+                return {"success": True, "tags": tags, "job_id": None}
+            if file_id is not None and len(tags) > 500:
+                raise HTTPException(status_code=422, detail="标签总数不能超过 500")
+            if not db_manager.update_tags(record.path, tags, project_id, file_uuid=record.file_uuid):
+                raise HTTPException(status_code=500, detail="标签保存失败")
+            job_id = db_manager.create_job(project_id, "text_metadata_refresh", 1)
+        # Invalidate keyword and chat caches even if embedding is unavailable.
+        reset_ai_chat_service(project_id)
+        background_tasks.add_task(_refresh_file_tags, project_id, record.file_uuid, job_id)
+    return {"success": True, "message": "标签已更新", "tags": tags, "job_id": job_id}
 
-        if not success:
-            raise HTTPException(status_code=404, detail="文件不存在")
+
+async def _refresh_file_tags(project_id: str, file_id: str, job_id: str) -> None:
+    """Refresh just the edited document, reading its latest tags under the writer lock."""
+    db = get_db_manager()
+    async with _get_project_index_lock(project_id):
         try:
-            await _get_project_searcher(current_project_id).clear_cache()
+            job = db.get_job(job_id)
+            record = db.get_file_by_uuid(file_id, project_id)
+            if not job or job["cancel_requested"] or not record or project_id in _projects_deleting:
+                db.update_job(job_id, state="cancelled", stage="cancelled")
+                return
+            db.update_job(job_id, state="running", stage="text_vector")
+            indexed = await _index_text_metadata_artifact(project_id, file_id, record, record.tags)
+            if not indexed:
+                raise RuntimeError("标签已保存，文本索引刷新失败，请检查嵌入模型")
+            db.upsert_index_manifest(
+                project_id, "text_vector", revision_increment=1,
+                **_manifest_update_values(_get_active_text_indexer(project_id).get_manifest()),
+            )
+            db.update_job(job_id, state="completed", stage="done", processed=1)
         except Exception as exc:
-            logger.debug(f"清理搜索缓存失败: {exc}")
-        job_id = db_manager.create_job(current_project_id, "text_metadata_refresh", 1)
-        background_tasks.add_task(
-            _repair_index_task,
-            job_id,
-            current_project_id,
-            ["text_vector"],
-            "reconcile",
-        )
-    return {"success": True, "message": "标签已更新", "job_id": job_id}
+            db.update_job(
+                job_id, state="failed", stage="failed", error_code="text_index_failed",
+                error_message=str(exc),
+            )
 
 
 @app.delete("/api/v1/db/file/{path:path}")
@@ -1914,7 +1993,8 @@ async def search_audio(request: schemas.SearchRequest):
     """
     try:
         project_id = request.project_id
-        if not is_safe_project_id(project_id) or not get_db_manager().get_project(project_id):
+        db_manager = get_db_manager()
+        if not is_safe_project_id(project_id) or not db_manager.get_project(project_id):
             raise SoundBotAPIError("project_not_found", "工程不存在", status_code=404)
         searcher = _get_project_searcher(project_id)
 
