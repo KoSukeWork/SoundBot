@@ -72,7 +72,12 @@ SoundBot 使用 Electron 提供桌面界面，以 FastAPI、SQLite、PyAV 和 Ch
 
 ### 用 Codex 连接音效库（MCP）
 
-当前源码提供本机 stdio 服务。安装下方开发环境的 Python 依赖后，在仓库根目录执行一次注册。Windows PowerShell 示例
+在 **设置 → MCP 设置** 选择连接方式。两种方式提供相同的工具，可以分别开关，保存后立即生效。
+
+- **Streamable HTTP** 默认关闭。开启本机 MCP 服务，选择端口（默认 `43818`），保存后复制地址。在客户端填入该地址，或在终端运行 `codex mcp add soundbot --url http://127.0.0.1:43818/mcp`。只监听本机，退出 SoundBot 后服务停止。开启期间本机其他程序也能访问和修改音效库，请只在可信电脑上使用。
+- **stdio** 默认允许。客户端按需启动独立进程，无需设置监听端口。关闭后，已连接的客户端也无法再调用工具。重新允许后，如果客户端缓存了工具列表，请重新连接。
+
+如需从源码使用 stdio，安装下方开发环境的 Python 依赖后，在仓库根目录执行一次注册。Windows PowerShell 示例
 
 ```powershell
 codex mcp add soundbot -- "$PWD\.venv\Scripts\python.exe" "$PWD\backend\soundbot_mcp.py"
@@ -84,7 +89,7 @@ macOS 可执行 `codex mcp add soundbot -- "$PWD/.venv/bin/python" "$PWD/backend
 
 - `list_projects`、`get_sound`、`get_job` 和 `search_sounds` 支持离线只读查询。搜索留空可分页浏览，`keyword` 按路径、文件名和标签匹配，默认 `auto` 优先调用运行中的桌面搜索。结果中的 `file_id` 与 `project_id` 配合使用。
 - 打开同一数据目录的 SoundBot 后，`create_project` 新建工程，`import_sounds` 导入绝对路径指向的文件或目录，`update_sound_tags` 追加、移除或替换标签，`export_clip` 将选段另存为临时 WAV。标签编辑需要本分支的桌面后端。导入和标签索引进度可用返回的 `job_id` 查询。
-- 服务跟随 SoundBot 的数据目录设置和实际端口，默认访问 `127.0.0.1:43817`。使用自定义环境时，请给 MCP 进程传入相同的 `SOUNDBOT_USER_DATA_DIR`、`SOUNDBOT_DATA_DIR` 或 `SOUNDBOT_PORT`。客户端会收到查询返回的本地路径和元数据。
+- 工具跟随 SoundBot 的数据目录设置和后端端口。桌面 API 默认使用 `127.0.0.1:43817`，与 MCP 的 HTTP 端口相互独立。使用自定义环境时，请给 stdio 进程传入相同的 `SOUNDBOT_USER_DATA_DIR`、`SOUNDBOT_DATA_DIR` 或 `SOUNDBOT_PORT`。客户端会收到查询返回的本地路径和元数据。
 
 ***
 

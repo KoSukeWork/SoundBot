@@ -29,8 +29,8 @@ if __name__ == '__main__' and '--storage-tool' in sys.argv:
 if __name__ == '__main__' and sys.argv[1:] == ['--mcp']:
     # Only the MCP transport may write to stdout. Skip the desktop runtime,
     # including its storage lock, model loading and index recovery.
-    from soundbot_mcp import server
-    server.run(transport="stdio")
+    from soundbot_mcp import create_server
+    create_server().run(transport="stdio")
     raise SystemExit(0)
 
 import os
@@ -85,6 +85,7 @@ import uvicorn
 
 import config
 from models import schemas
+from core.mcp_service import MCPService, MCPSettings
 from core.indexer import (
     get_indexer,
     AudioIndexer,
@@ -367,9 +368,14 @@ async def lifespan(app: FastAPI):
                     atomic_bytes(hint, str(_uvicorn_server.config.port).encode("ascii"))
                 except OSError as exc:
                     logger.warning(f"无法记录后端端口: {exc}")
+            port = _uvicorn_server.config.port if _uvicorn_server is not None else config.PORT
+            app.state.mcp = MCPService(port)
             try:
+                if not _startup_paused:
+                    await app.state.mcp.start()
                 yield
             finally:
+                await app.state.mcp.stop()
                 if _uvicorn_server is not None:
                     try:
                         hint.unlink(missing_ok=True)
@@ -441,11 +447,28 @@ async def storage_shutdown(request: Request, background_tasks: BackgroundTasks):
 async def storage_resume(request: Request):
     global _startup_paused
     _check_control_token(request)
+    if _startup_paused:
+        await request.app.state.mcp.start()
     _startup_paused = False
     _schedule_waveform_reconcile()
     if is_embedder_available():
         _schedule_model_ready_reconcile()
     return {'resumed': True}
+
+
+@app.post('/api/v1/system/mcp')
+async def desktop_mcp(request: Request, settings: MCPSettings | None = None):
+    _check_control_token(request)
+    if _storage_shutdown or _startup_paused:
+        raise HTTPException(status_code=503, detail="Data directory switch in progress")
+    service = request.app.state.mcp
+    if settings is None:
+        return service.status()
+    try:
+        return await service.configure(settings)
+    except OSError as exc:
+        logger.warning(f"MCP 设置失败: {exc}")
+        raise HTTPException(status_code=409, detail="无法保存 MCP 设置，请检查端口占用和目录权限") from exc
 
 
 @app.exception_handler(SoundBotAPIError)

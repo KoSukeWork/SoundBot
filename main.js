@@ -1215,9 +1215,11 @@ function storageInfo() {
   return { data_dir: path.resolve(selected), overridden: Boolean(process.env.SOUNDBOT_DATA_DIR), changing: storageChanging };
 }
 
-async function desktopControl(action) {
+async function desktopControl(action, body) {
   const response = await fetch(`${apiBaseUrl}/system/${action}`, {
-    method: 'POST', headers: { 'X-SoundBot-Control': backendControlToken },
+    method: 'POST', headers: { 'X-SoundBot-Control': backendControlToken, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    redirect: 'error',
     signal: AbortSignal.timeout(10000)
   });
   const payload = await response.json();
@@ -1509,6 +1511,15 @@ function setupIpcHandlers() {
     if (action === 'get') return storageInfo();
     if (action === 'change') return chooseDataDirectory(event);
     throw new Error('Unknown storage action');
+  });
+
+  ipcMain.handle('mcp-settings', async (event, settings) => {
+    if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame) {
+      throw new Error('Unexpected MCP settings caller');
+    }
+    const ready = await ensureBackendStarted();
+    if (!ready.success) throw new Error(ready.error || 'Backend unavailable');
+    return desktopControl('mcp', settings);
   });
 
   // 后端 API 代理

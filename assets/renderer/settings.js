@@ -75,7 +75,100 @@
         };
     }
 
+    function bindMcpSettings(i18n) {
+        const byId = id => global.document.getElementById(id);
+        const dialog = byId('mcpModal');
+        const fields = byId('mcpFields');
+        const http = byId('mcpHttpEnabled');
+        const stdio = byId('mcpStdioEnabled');
+        const port = byId('mcpPort');
+        const url = byId('mcpUrl');
+        const copy = byId('mcpCopy');
+        const save = byId('mcpSave');
+        const close = byId('mcpClose');
+        const feedback = byId('mcpFeedback');
+        const status = byId('mcpStatus');
+        let current;
+
+        function message(key, error = false) {
+            feedback.textContent = key ? i18n.t(key) : '';
+            feedback.classList.toggle('text-red-500', error);
+        }
+
+        function preview() {
+            const value = port.valueAsNumber;
+            const conflict = http.checked && value === current.backend_port;
+            const valid = port.validity.valid && !conflict;
+            url.textContent = valid ? `http://127.0.0.1:${value}/mcp` : '—';
+            copy.disabled = !valid;
+            const changed = http.checked !== current.http_enabled || stdio.checked !== current.stdio_enabled
+                || value !== current.port || (http.checked && !current.running);
+            save.disabled = !valid || !changed;
+            message(conflict ? 'mcp.conflict' : !valid ? 'mcp.invalidPort' : changed ? 'mcp.unsaved' : '', !valid);
+        }
+
+        function render(settings) {
+            current = settings;
+            http.checked = settings.http_enabled;
+            stdio.checked = settings.stdio_enabled;
+            port.value = settings.port;
+            fields.disabled = false;
+            status.textContent = settings.running ? i18n.t('mcp.running', settings) : i18n.t('mcp.stopped');
+            status.style.color = settings.running ? '#16a34a' : 'var(--text-secondary)';
+            preview();
+            if (settings.http_enabled && !settings.running) message('mcp.unavailable', true);
+        }
+
+        byId('openMcpSettingsBtn').addEventListener('click', async () => {
+            const dropdown = byId('settingsDropdown');
+            dropdown.classList.add('hidden');
+            dropdown.classList.remove('visible');
+            fields.disabled = save.disabled = true;
+            status.textContent = i18n.t('loading');
+            message('');
+            dialog.showModal();
+            try {
+                render(await global.electronAPI.mcp.getSettings());
+            } catch {
+                status.textContent = '';
+                message('mcp.loadError', true);
+            }
+        });
+        fields.addEventListener('input', preview);
+        copy.addEventListener('click', async () => {
+            try {
+                await global.navigator.clipboard.writeText(url.textContent);
+                message('mcp.copied');
+            } catch {
+                message('mcp.copyError', true);
+            }
+        });
+        close.addEventListener('click', () => dialog.close());
+        dialog.addEventListener('cancel', event => {
+            if (close.disabled) event.preventDefault();
+        });
+        dialog.addEventListener('keydown', event => event.stopPropagation());
+        byId('mcpForm').addEventListener('submit', async event => {
+            event.preventDefault();
+            if (save.disabled) return;
+            fields.disabled = save.disabled = close.disabled = true;
+            message('loading');
+            try {
+                render(await global.electronAPI.mcp.saveSettings({
+                    http_enabled: http.checked, port: port.valueAsNumber, stdio_enabled: stdio.checked
+                }));
+                message('mcp.saved');
+            } catch {
+                fields.disabled = save.disabled = false;
+                message('mcp.saveError', true);
+            } finally {
+                close.disabled = false;
+            }
+        });
+    }
+
     namespace.settings = Object.freeze({
+        bindMcpSettings,
         unsupportedProviders,
         llmSecretInputs,
         embeddingSecretInputs,

@@ -46,6 +46,8 @@ async function run() {
     importFiles: typeof window.electronAPI?.backendAPI?.importFiles,
     importFolderAsync: typeof window.electronAPI?.backendAPI?.importFolderAsync,
     getWaveformById: typeof window.electronAPI?.backendAPI?.getWaveformById,
+    getMcpSettings: typeof window.electronAPI?.mcp?.getSettings,
+    saveMcpSettings: typeof window.electronAPI?.mcp?.saveSettings,
     legacyNodeAPI: typeof window.nodeAPI
   })`);
 
@@ -57,7 +59,9 @@ async function run() {
     'getCapabilities',
     'importFiles',
     'importFolderAsync',
-    'getWaveformById'
+    'getWaveformById',
+    'getMcpSettings',
+    'saveMcpSettings'
   ]) {
     assert.equal(contract[key], 'function', `${key} is not exposed by the sandboxed preload`);
   }

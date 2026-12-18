@@ -73,7 +73,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
     isMaximized: () => ipcRenderer.invoke('window-control', 'isMaximized')
   },
 
-  // 文件导入（专门为导入按钮设计）
+  mcp: {
+    getSettings: () => ipcRenderer.invoke('mcp-settings'),
+    saveSettings: (settings) => ipcRenderer.invoke('mcp-settings', settings)
+  },
+
+  // 数据目录
   storage: {
     getDirectory: () => ipcRenderer.invoke('storage-directory', 'get'),
     changeDirectory: () => ipcRenderer.invoke('storage-directory', 'change'),

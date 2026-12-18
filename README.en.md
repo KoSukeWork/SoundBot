@@ -72,7 +72,12 @@ The current source version is **v0.2.1-beta.3 (prerelease)**. This release fixes
 
 ### Connect Codex to the library over MCP
 
-Install the Python development dependencies below and register the local stdio server once from the repository root. On Windows, run this in PowerShell.
+Open **Settings → MCP Settings**. Both transports expose the same tools. Their switches are independent and changes apply when you save.
+
+- **Streamable HTTP** is off by default. Enable the local MCP server, choose a port (default `43818`), save and copy the URL. Enter the URL in your client or run `codex mcp add soundbot --url http://127.0.0.1:43818/mcp`. The listener is loopback-only and stops when you quit SoundBot. Other programs on this computer can access and modify your library while it is enabled. Use it only on a trusted machine.
+- **stdio** is allowed by default. The client launches a separate process on demand without a listening port. Disabling it blocks further calls even in existing sessions. Reconnect after enabling it if your client caches tool lists.
+
+To use stdio from source, install the Python development dependencies below and register the server once from the repository root. On Windows, run this in PowerShell.
 
 ```powershell
 codex mcp add soundbot -- "$PWD\.venv\Scripts\python.exe" "$PWD\backend\soundbot_mcp.py"
@@ -84,7 +89,7 @@ Start a new Codex session and try “Find five whooshes under one second in the 
 
 - `list_projects`, `get_sound`, `get_job` and `search_sounds` work offline through read-only queries. Leave the query empty to browse pages. The `keyword` mode matches paths, filenames and tags. The default `auto` mode uses desktop search when available. Use the returned `file_id` with its `project_id`.
 - With SoundBot running on the same library, use `create_project`, `import_sounds` (absolute file or folder paths), `update_sound_tags` (add, remove or replace) and `export_clip` (new temporary WAV with optional fades). Tag edits require the desktop backend from this branch. Track imports and tag indexing with the returned `job_id`.
-- The server follows the saved data directory and active backend port, defaulting to `127.0.0.1:43817`. Pass matching `SOUNDBOT_USER_DATA_DIR`, `SOUNDBOT_DATA_DIR` or `SOUNDBOT_PORT` overrides to the MCP process when applicable. Query results share local paths and metadata with the client.
+- Tools follow the saved data directory and active desktop API port (default `127.0.0.1:43817`), independent of the MCP HTTP port. Pass matching `SOUNDBOT_USER_DATA_DIR`, `SOUNDBOT_DATA_DIR` or `SOUNDBOT_PORT` overrides to the stdio process when applicable. Query results share local paths and metadata with the client.
 
 ***
 

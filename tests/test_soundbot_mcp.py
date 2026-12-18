@@ -1,8 +1,9 @@
-"""Exercise the stdio protocol and project isolation against disposable libraries."""
+"""Exercise both MCP transports and project isolation against disposable libraries."""
 
 import json
 import os
 from pathlib import Path
+import socket
 import sys
 import tempfile
 import unittest
@@ -11,6 +12,7 @@ from unittest import mock
 import httpx
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from mcp.client.streamable_http import streamable_http_client
 from mcp.server.fastmcp.exceptions import ToolError
 
 
@@ -20,6 +22,7 @@ os.environ.setdefault("SOUNDBOT_USER_DATA_DIR", str(ROOT / ".test-data" / "mcp-c
 
 import main
 from core.database import AudioFileRecord, DatabaseManager
+from core.mcp_service import MCPService, MCPSettings
 
 # FastMCP configures the root logger at construction. Keep the test runner's
 # handlers intact when this module is imported during discovery.
@@ -86,6 +89,77 @@ class SoundBotMCPTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue((await client.call_tool("search_sounds", {"page_size": 5000})).isError)
             job = await client.call_tool("get_job", {"job_id": job_id})
             self.assertEqual(job.structuredContent["state"], "running")
+            MCPSettings(stdio_enabled=False).save()
+            self.assertFalse((await client.list_tools()).tools)
+            self.assertTrue((await client.call_tool("list_projects", {})).isError)
+            MCPSettings(stdio_enabled=True).save()
+            self.assertFalse((await client.call_tool("list_projects", {})).isError)
+
+    @staticmethod
+    def free_port():
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            return sock.getsockname()[1]
+
+    async def test_desktop_settings_require_control_token_and_validate_port(self):
+        service = MCPService(43817)
+        self.addAsyncCleanup(service.stop)
+        self.enterContext(mock.patch.dict(os.environ, {"SOUNDBOT_CONTROL_TOKEN": "test-control"}))
+        self.enterContext(mock.patch.object(main.app.state, "mcp", service, create=True))
+        route = "/api/v1/system/mcp"
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
+            self.assertEqual((await client.post(route)).status_code, 403)
+            self.assertEqual((await client.post(route, json={"http_enabled": True})).status_code, 403)
+            client.headers["X-SoundBot-Control"] = "test-control"
+            status = (await client.post(route)).json()
+            self.assertFalse(status["running"])
+            self.assertTrue(status["stdio_enabled"])
+            for port in (0, 1023, 65536, 43818.5, "43818", True):
+                self.assertEqual((await client.post(route, json={"port": port})).status_code, 422)
+            conflict = await client.post(route, json={"http_enabled": True, "port": 43817})
+            self.assertEqual(conflict.status_code, 409)
+            self.assertEqual((await client.post(route)).json(), status)
+
+    async def test_streamable_http_rebind_restart_and_stop(self):
+        service = MCPService(43817)
+        self.addAsyncCleanup(service.stop)
+        await service.start()
+        self.assertFalse(service.status()["running"])
+        port = self.free_port()
+        settings = MCPSettings(http_enabled=True, port=port, stdio_enabled=False)
+        self.assertTrue((await service.configure(settings))["running"])
+        url = f"http://127.0.0.1:{port}/mcp"
+        with socket.socket() as busy:
+            busy.bind(("127.0.0.1", 0))
+            busy.listen()
+            with self.assertRaises(OSError):
+                await service.configure(MCPSettings(http_enabled=True, port=busy.getsockname()[1]))
+            self.assertEqual(MCPSettings.load(), settings)
+        async with httpx.AsyncClient(trust_env=False) as client:
+            for headers, expected in [({"Origin": "https://untrusted.invalid"}, 403), ({"Host": "untrusted.invalid"}, 421)]:
+                self.assertEqual((await client.post(url, headers=headers, json={})).status_code, expected)
+            async with streamable_http_client(url, http_client=client) as streams:
+                async with ClientSession(*streams[:2]) as session:
+                    await session.initialize()
+                    self.assertEqual(len((await session.list_tools()).tools), 8)
+                    result = await session.call_tool("list_projects", {})
+                    self.assertEqual(len(result.structuredContent["projects"]), 2)
+            new_port = self.free_port()
+            with mock.patch.object(MCPSettings, "save", side_effect=PermissionError), self.assertRaises(PermissionError):
+                await service.configure(MCPSettings(http_enabled=True, port=new_port))
+            self.assertEqual(service.status()["port"], port)
+            await service.configure(MCPSettings(http_enabled=True, port=new_port))
+            with self.assertRaises(httpx.ConnectError):
+                await client.post(url, json={})
+            await service.stop()
+            restored = MCPService(43817)
+            self.addAsyncCleanup(restored.stop)
+            await restored.start()
+            self.assertTrue(restored.status()["running"])
+            self.assertEqual(restored.status()["port"], new_port)
+            self.assertFalse((await restored.configure(MCPSettings(port=new_port)))["running"])
+            with self.assertRaises(httpx.ConnectError):
+                await client.post(f"http://127.0.0.1:{new_port}/mcp", json={})
 
     async def test_tag_edit_uses_file_id_and_refreshes_only_its_project(self):
         self.enterContext(mock.patch.object(main, "get_db_manager", return_value=self.db))

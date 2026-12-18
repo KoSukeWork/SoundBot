@@ -86,6 +86,13 @@
         .dropdown-menu { transform-origin: top right; transition: all 0.15s ease; }
         .dropdown-menu.hidden { opacity: 0; transform: scale(0.95); pointer-events: none; }
         .dropdown-menu.visible { opacity: 1; transform: scale(1); pointer-events: auto; }
+        #mcpModal { margin: auto; width: min(480px, 92vw); max-height: 90vh; color: var(--text-primary); background: var(--bg-secondary); }
+        #mcpModal::backdrop { background: rgba(0,0,0,.5); }
+        #mcpModal :is(input,button):disabled { opacity: .5; cursor: default; }
+        #mcpModal input[role=switch] { appearance: none; flex: none; width: 36px; height: 20px; border-radius: 12px; background: #888; cursor: pointer; }
+        #mcpModal input[role=switch]::after { content: ''; display: block; margin: 3px; width: 14px; height: 14px; border-radius: 50%; background: white; transition: transform .15s; }
+        #mcpModal input[role=switch]:checked { background: #2563eb; }
+        #mcpModal input[role=switch]:checked::after { transform: translateX(16px); }
         
         :root {
             --bg-primary: #ffffff; --bg-secondary: #fafafa; --bg-tertiary: #f5f5f5;
@@ -191,6 +198,10 @@
                     <button id="openAISettingsBtn" class="w-full px-4 py-2 text-sm text-left hover:bg-black/5 dark:hover:bg-white/5 flex items-center gap-2">
                         <i data-lucide="bot" class="w-4 h-4"></i>
                         <span data-i18n="settings.ai">AI 设置</span>
+                    </button>
+                    <button id="openMcpSettingsBtn" class="w-full px-4 py-2 text-sm text-left hover:bg-black/5 dark:hover:bg-white/5 flex items-center gap-2">
+                        <i data-lucide="plug" class="w-4 h-4"></i>
+                        <span data-i18n="settings.mcp">MCP 设置</span>
                     </button>
                     <div class="border-t my-2" style="border-color: var(--border-color);"></div>
                     <button id="themeToggle" class="w-full px-4 py-2 text-sm text-left hover:bg-black/5 dark:hover:bg-white/5 flex items-center gap-2">
@@ -4667,6 +4678,7 @@
                 }, 100);
             });
             // Settings
+            rendererSettings.bindMcpSettings(i18n);
             document.getElementById('settingsBtn').addEventListener('click', (e) => {
                 e.stopPropagation();
                 toggleSettings();
@@ -6075,6 +6087,43 @@
             </div>
         </div>
     </div>
+
+    <dialog id="mcpModal" class="rounded-xl shadow-xl text-sm border" style="border-color: var(--border-color);" aria-labelledby="mcpTitle">
+        <form id="mcpForm" novalidate>
+            <div class="flex items-center justify-between px-6 py-4 border-b" style="border-color: var(--border-color);">
+                <h3 id="mcpTitle" class="text-lg font-semibold" data-i18n="settings.mcp">MCP 设置</h3>
+                <span id="mcpStatus" class="text-xs font-medium" role="status"></span>
+            </div>
+            <fieldset id="mcpFields" class="px-6 py-5" disabled>
+                <label class="flex items-center justify-between font-medium gap-3">
+                    <span data-i18n="mcp.http">启用本机 MCP 服务（Streamable HTTP）</span>
+                    <input id="mcpHttpEnabled" type="checkbox" role="switch">
+                </label>
+                <p class="text-xs leading-5 mt-2" style="color: var(--text-secondary);" data-i18n="mcp.httpHint">仅允许本机程序查询和修改音效库。退出 SoundBot 后停止服务。</p>
+                <div class="flex items-center justify-between gap-3 mt-4">
+                    <label for="mcpPort" data-i18n="mcp.port">MCP 端口</label>
+                    <input id="mcpPort" class="rounded-md border px-3 py-1.5 w-28 font-mono" type="number" min="1024" max="65535" step="1" required
+                           style="background: var(--bg-primary); border-color: var(--border-color);">
+                </div>
+                <div class="flex items-center justify-between px-3 py-2.5 rounded-md gap-2 mt-3" style="background: var(--bg-tertiary);">
+                    <code id="mcpUrl" class="text-xs select-all break-all"></code>
+                    <button id="mcpCopy" type="button" class="text-xs shrink-0 text-blue-600 dark:text-blue-400 hover:underline" data-i18n="mcp.copy">复制地址</button>
+                </div>
+                <div class="mt-5 pt-5 border-t" style="border-color: var(--border-color);">
+                    <label class="flex items-center justify-between font-medium gap-3">
+                        <span data-i18n="mcp.stdio">允许 stdio 客户端访问</span>
+                        <input id="mcpStdioEnabled" type="checkbox" role="switch">
+                    </label>
+                    <p class="text-xs leading-5 mt-2" style="color: var(--text-secondary);" data-i18n="mcp.stdioHint">客户端通过 --mcp 启动，无需端口。退出 SoundBot 后仍可离线查询音效。</p>
+                </div>
+            </fieldset>
+            <div class="flex items-center gap-3 px-6 py-4 border-t" style="border-color: var(--border-color);">
+                <span id="mcpFeedback" class="text-xs flex-1" role="status"></span>
+                <button type="button" id="mcpClose" class="px-4 py-2 rounded-md hover:opacity-80" style="background: var(--bg-tertiary);" data-i18n="close">关闭</button>
+                <button type="submit" id="mcpSave" class="px-4 py-2 rounded-md bg-blue-600 text-white font-medium hover:bg-blue-700" data-i18n="save" disabled>保存</button>
+            </div>
+        </form>
+    </dialog>
 
     <!-- AI 设置弹窗 -->
     <div id="settingsModal" class="fixed inset-0 z-[100] hidden items-center justify-center" style="background-color: rgba(0, 0, 0, 0.5);">

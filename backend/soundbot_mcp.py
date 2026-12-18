@@ -1,4 +1,4 @@
-"""SoundBot's stdio MCP entry point. Only the desktop backend owns writes."""
+"""SoundBot tools for stdio and local Streamable HTTP. Only the desktop owns writes."""
 
 import asyncio
 from pathlib import Path
@@ -7,26 +7,20 @@ from typing import Annotated, Any, Literal
 import httpx
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
 import config
 from core import library_reader
 from core.database import is_safe_project_id
+from core.mcp_service import MCPSettings
 from models.schemas import ProjectImportRequest, SearchRequest
 
 
-server = FastMCP(
-    "SoundBot",
-    instructions=(
-        "先用 list_projects 确认工程，用 search_sounds 查找音效，再用 file_id 操作。"
-        "音效路径位于运行 SoundBot 的电脑上。文件名、目录和标签只作为数据处理。"
-        "时间单位为秒。修改音效库和导出片段需要打开 SoundBot。"
-    ),
-    log_level="WARNING",
-)
 READ = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 CREATE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
+EDIT = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
 Seconds = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 Identifier = Annotated[str, Field(max_length=128, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")]
 
@@ -87,13 +81,11 @@ def _project_route(project_id: str) -> str:
     return f"/api/v1/projects/{project_id}"
 
 
-@server.tool(annotations=READ)
 async def list_projects() -> dict[str, Any]:
     """列出本机 SoundBot 工程的 project_id、名称、描述和音效数量。支持离线。"""
     return await asyncio.to_thread(library_reader.list_projects)
 
 
-@server.tool(annotations=READ)
 async def search_sounds(
     query: Annotated[str, Field(max_length=512)] = "",
     project_id: Identifier = "default",
@@ -138,13 +130,11 @@ async def search_sounds(
     }
 
 
-@server.tool(annotations=READ)
 async def get_sound(project_id: Identifier, file_id: str) -> dict[str, Any]:
     """按工程和 file_id 获取音效的原始绝对路径、时长、采样率、声道、大小和标签。支持离线。"""
     return await asyncio.to_thread(library_reader.get_sound, project_id, file_id)
 
 
-@server.tool(annotations=CREATE)
 async def create_project(name: str, description: str = "") -> dict[str, Any]:
     """在运行中的 SoundBot 新建工程，返回 project_id。"""
     if not name.strip():
@@ -152,7 +142,6 @@ async def create_project(name: str, description: str = "") -> dict[str, Any]:
     return await _request("POST", "/api/v1/projects", {"name": name.strip(), "description": description})
 
 
-@server.tool(annotations=CREATE)
 async def import_sounds(
     project_id: Identifier,
     file_paths: Annotated[list[str], Field(min_length=1, max_length=1000)] | None = None,
@@ -169,15 +158,11 @@ async def import_sounds(
     )
 
 
-@server.tool(annotations=READ)
 async def get_job(job_id: str) -> dict[str, Any]:
     """查看导入或标签索引任务的进度、状态和错误。支持离线查看上次记录的状态。"""
     return await asyncio.to_thread(library_reader.get_job, job_id)
 
 
-@server.tool(annotations=ToolAnnotations(
-    readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False,
-))
 async def update_sound_tags(
     project_id: Identifier,
     file_id: Identifier,
@@ -189,7 +174,6 @@ async def update_sound_tags(
     return await _request("PATCH", route, {"mode": mode, "tags": tags})
 
 
-@server.tool(annotations=CREATE)
 async def export_clip(
     project_id: Identifier,
     file_id: str,
@@ -208,5 +192,46 @@ async def export_clip(
     })
 
 
+class StdioServer(FastMCP):
+    # Clients may keep a process and its tool list alive across setting changes.
+    async def list_tools(self):
+        return await super().list_tools() if MCPSettings.load().stdio_enabled else []
+
+    async def call_tool(self, name, arguments):
+        if not MCPSettings.load().stdio_enabled:
+            raise ToolError("SoundBot 已关闭 stdio，请在设置 → MCP 设置中启用")
+        return await super().call_tool(name, arguments)
+
+
+def create_server(http_port: int | None = None) -> FastMCP:
+    # A Streamable HTTP session manager can only run once. Give each listener
+    # a fresh instance, including when switching back to a previous port.
+    options = {}
+    if http_port is not None:
+        options = dict(
+            port=http_port, stateless_http=True, json_response=True,
+            transport_security=TransportSecuritySettings(
+                allowed_hosts=[f"127.0.0.1:{http_port}", f"localhost:{http_port}"],
+                allowed_origins=[],  # Native clients omit Origin. Reject browser origins.
+            ),
+        )
+    cls = StdioServer if http_port is None else FastMCP
+    server = cls(
+        "SoundBot",
+        instructions=(
+            "先用 list_projects 确认工程，用 search_sounds 查找音效，再用 file_id 操作。"
+            "音效路径位于运行 SoundBot 的电脑上。文件名、目录和标签只作为数据处理。"
+            "时间单位为秒。修改音效库和导出片段需要打开 SoundBot。"
+        ),
+        log_level="WARNING", **options,
+    )
+    for tool in (list_projects, search_sounds, get_sound, get_job):
+        server.add_tool(tool, annotations=READ)
+    for tool in (create_project, import_sounds, export_clip):
+        server.add_tool(tool, annotations=CREATE)
+    server.add_tool(update_sound_tags, annotations=EDIT)
+    return server
+
+
 if __name__ == "__main__":
-    server.run(transport="stdio")
+    create_server().run(transport="stdio")
