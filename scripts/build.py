@@ -26,6 +26,7 @@ import argparse
 import json
 import platform
 import struct
+import tempfile
 from pathlib import Path
 from typing import Optional
 
@@ -149,7 +150,7 @@ def verify_native_backend_bundle(bundle_dir: Path) -> Path:
 
 
 def verify_frozen_runtime_assets(bundle_dir: Path, target_platform: str) -> None:
-    """Run the release-level PyAV/FFmpeg/license gate."""
+    """Verify native audio, licenses, and the bundled MCP stdio entry point."""
     arch = "x64" if target_platform == "windows" else "arm64"
     run_command([
         sys.executable,
@@ -158,6 +159,181 @@ def verify_frozen_runtime_assets(bundle_dir: Path, target_platform: str) -> None
         "--platform", target_platform,
         "--arch", arch,
     ])
+    with tempfile.TemporaryDirectory(prefix="soundbot-mcp-build-") as temporary:
+        test_env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1",
+                        SOUNDBOT_USER_DATA_DIR=str(Path(temporary) / "data"),
+                        SOUNDBOT_TEST_MCP_EXECUTABLE=str(backend_executable_path(bundle_dir).resolve()))
+        run_command([sys.executable, "-m", "unittest", "discover", "-s", str(PROJECT_ROOT / "tests"),
+                     "-p", "test_automation.py", "-v"], cwd=PROJECT_ROOT, env=test_env)
+
+
+def rust_worker_name(target_platform: str) -> str:
+    return "soundbot-rust-worker.exe" if target_platform == "windows" else "soundbot-rust-worker"
+
+
+def verify_rust_worker(bundle_dir: Path, target_platform: str) -> None:
+    worker = bundle_dir / rust_worker_name(target_platform)
+    expected = (target_platform, "x64" if target_platform == "windows" else "arm64")
+    if native_executable_architecture(worker) != expected:
+        raise RuntimeError("Rust worker and installer architectures differ")
+    if subprocess.check_output([str(worker), "--worker-version"], timeout=5).strip() != b"soundbot-worker/1":
+        raise RuntimeError("Unexpected SoundBot Rust worker protocol")
+
+
+def stage_rust_worker(bundle_dir: Path, target_platform: str) -> None:
+    stage_rust_binary(bundle_dir, target_platform, rust_worker_name(target_platform))
+    verify_rust_worker(bundle_dir, target_platform)
+
+
+def stage_rust_binary(bundle_dir: Path, target_platform: str, filename: str) -> None:
+    manifest = PROJECT_ROOT / "rust-backend" / "Cargo.toml"
+    target = "x86_64-pc-windows-msvc" if target_platform == "windows" else "aarch64-apple-darwin"
+    with tempfile.TemporaryDirectory(prefix="soundbot-rust-build-") as directory:
+        run_command(["cargo", "build", "--release", "--locked", "--manifest-path", str(manifest),
+                     "--target", target, "--target-dir", directory], capture=False)
+        executable = backend_executable_path(Path(directory) / target / "release")
+        shutil.copy2(executable, bundle_dir / filename)
+    metadata = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--locked", "--format-version", "1", "--manifest-path", str(manifest),
+         "--filter-platform", target], encoding="utf-8",
+    ))
+    dependencies = {node["id"] for node in metadata["resolve"]["nodes"]} - {metadata["resolve"]["root"]}
+    notices = bundle_dir / "licenses" / "rust-worker"
+    for crate in metadata["packages"]:
+        if crate["id"] not in dependencies:
+            continue
+        source = Path(crate["manifest_path"]).parent
+        destination = notices / f'{crate["name"]}-{crate["version"]}'
+        destination.mkdir(parents=True, exist_ok=True)
+        for notice in source.iterdir():
+            if notice.is_file() and notice.name.lower().startswith(("license", "copying", "notice", "copyright")):
+                shutil.copy2(notice, destination / notice.name)
+        if crate["license_file"]:
+            notice = source / crate["license_file"]
+            shutil.copy2(notice, destination / notice.name)
+        (destination / "package-license.txt").write_text(crate["license"] or "See license file", encoding="utf-8")
+
+
+def verify_rust_native_bundle(bundle: Path, target_platform: str, *, with_ffmpeg: bool = False) -> None:
+    executable = backend_executable_path(bundle)
+    expected = (target_platform, "x64" if target_platform == "windows" else "arm64")
+    if native_executable_architecture(executable) != expected:
+        raise RuntimeError("Rust application and installer architectures differ")
+    worker = bundle / ("soundbot-vst-worker.exe" if target_platform == "windows" else "soundbot-vst-worker")
+    if native_executable_architecture(worker) != expected:
+        raise RuntimeError("VST3 worker and installer architectures differ")
+    allowed = {executable.name, worker.name, "rust-native-preview.json", "licenses"}
+    if target_platform == "windows":
+        allowed.add("sqlite3.dll")
+        if native_executable_architecture(bundle / "sqlite3.dll") != expected:
+            raise RuntimeError("SQLite DLL and installer architectures differ")
+    if with_ffmpeg:
+        allowed.add("ffmpeg")
+        audio_libraries = list((bundle / "ffmpeg").iterdir())
+        extension = ".dll" if target_platform == "windows" else ".dylib"
+        if not audio_libraries or any(
+            not item.is_file() or item.suffix.lower() != extension
+            or item.name.lower().startswith(("python", "libpython"))
+            or native_executable_architecture(item) != expected for item in audio_libraries
+        ):
+            raise RuntimeError("Unexpected file or architecture in the native FFmpeg bundle")
+    if {path.name for path in bundle.iterdir()} != allowed:
+        raise RuntimeError("Unexpected contents in the Rust-only backend")
+    marker = json.loads((bundle / "rust-native-preview.json").read_text(encoding="utf-8"))
+    if marker != {"runtime": "rust-native-preview", "protocol": 1}:
+        raise RuntimeError("Unknown Rust backend manifest")
+    with tempfile.TemporaryDirectory(prefix="soundbot-native-verify-") as profile:
+        env = {**os.environ, "SOUNDBOT_USER_DATA_DIR": profile}
+        env.pop("SOUNDBOT_SQLITE_DLL", None)
+        env.pop("SOUNDBOT_NATIVE_FFMPEG_LIBS", None)
+        output = subprocess.check_output(
+            [str(executable), "--native-initialize"], cwd=bundle, env=env, timeout=15,
+        )
+        if subprocess.check_output([str(worker), "--native-version"], cwd=bundle, env=env, timeout=15).strip() != b"soundbot-native/1":
+            raise RuntimeError("Unexpected Rust VST3 worker protocol")
+        if with_ffmpeg and subprocess.check_output(
+            [str(executable), "--native-ffmpeg-check"], cwd=bundle, env=env, timeout=15,
+        ).strip() != b"ffmpeg/8":
+            raise RuntimeError("Unexpected native FFmpeg runtime")
+    if output.strip() != b"soundbot-native/1":
+        raise RuntimeError("Unexpected Rust application protocol")
+
+
+def build_rust_native_preview(target: str, *, skip_electron: bool, install_dependencies: bool,
+                              sqlite_dll: Path | None, ffmpeg_libraries: Path | None = None,
+                              output_root: Path | None = None) -> None:
+    if target == "windows" and (sqlite_dll is None or not sqlite_dll.is_file()):
+        raise RuntimeError("Windows Rust preview requires a standalone FTS5 SQLite library via --native-sqlite-dll")
+    root = output_root.resolve() if output_root is not None else (
+        PROJECT_ROOT / ("dist-rust-native-media" if ffmpeg_libraries is not None else "dist-rust-native")
+    )
+    bundle = root / "backend" / "soundbot-backend"
+    if bundle.exists():
+        shutil.rmtree(bundle)
+    bundle.mkdir(parents=True)
+    stage_rust_binary(bundle, target, backend_executable_path(bundle).name)
+    worker = bundle / ("soundbot-vst-worker.exe" if target == "windows" else "soundbot-vst-worker")
+    shutil.copy2(backend_executable_path(bundle), worker)
+    if target == "windows":
+        shutil.copy2(sqlite_dll, bundle / "sqlite3.dll")
+    if ffmpeg_libraries is not None:
+        ffmpeg_bundle = bundle / "ffmpeg"
+        ffmpeg_bundle.mkdir()
+        extension = ".dll" if target == "windows" else ".dylib"
+        for library in ffmpeg_libraries.iterdir():
+            if library.is_file() and library.suffix.lower() == extension:
+                if library.name.lower().startswith(("python", "libpython")):
+                    raise RuntimeError("The native audio directory contains a Python runtime")
+                shutil.copy2(library, ffmpeg_bundle / library.name)
+    (bundle / "rust-native-preview.json").write_text(
+        '{"runtime":"rust-native-preview","protocol":1}\n', encoding="utf-8",
+    )
+    verify_rust_native_bundle(bundle, target, with_ffmpeg=ffmpeg_libraries is not None)
+    log(f"Rust backend verified: {bundle}", "SUCCESS")
+    if skip_electron:
+        return
+
+    if install_dependencies:
+        install_npm_deps()
+    run_command([sys.executable, str(PROJECT_ROOT / "scripts" / "prepare_misans.py")])
+    environment = official_npm_environment()
+    prepare_electron_distribution(target, environment)
+    package = json.loads((PROJECT_ROOT / "package.json").read_text(encoding="utf-8"))
+    config = package["build"]
+    config["appId"] = "com.soundbot.app.rust-preview"
+    config["productName"] = "SoundBot Rust Preview"
+    config["artifactName"] = "SoundBot-Rust-Preview-${version}-${arch}.${ext}"
+    config["electronDist"] = str(PROJECT_ROOT / "node_modules" / "electron" / "dist")
+    output = root / "installer"
+    config["directories"]["output"] = str(output)
+    for item in config["extraResources"]:
+        if item["to"] == "backend/soundbot-backend":
+            item["from"] = str(bundle)
+    build_config = root / "electron-builder.json"
+    build_config.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
+    if target == "macos":
+        options = ["--dir", "--mac", "--arm64", f'--config.mac.identity={environment.get("CSC_NAME") or "-"}']
+    else:
+        options = ["--win", "--x64"]
+    run_command(["npx", "--no-install", "electron-builder", "--config", str(build_config), *options],
+                cwd=PROJECT_ROOT, env=environment, capture=False)
+    if target == "macos":
+        resources = list(output.glob("mac*/SoundBot Rust Preview.app/Contents/Resources"))
+    else:
+        resources = list(output.glob("*unpacked/resources"))
+    if len(resources) != 1:
+        raise RuntimeError("Could not locate the Rust preview application")
+    verify_rust_native_bundle(resources[0] / "backend" / "soundbot-backend", target,
+                              with_ffmpeg=ffmpeg_libraries is not None)
+    if target == "macos":
+        app = resources[0].parent.parent
+        archive = output / f"SoundBot-Rust-Preview-{package['version']}-arm64.zip"
+        run_command(["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", str(app), str(archive)])
+    else:
+        archive = output / f"SoundBot-Rust-Preview-{package['version']}-x64.exe"
+    if not archive.is_file():
+        raise RuntimeError("Could not locate the Rust preview archive or installer")
+    log(f"Rust preview installer verified: {output}", "SUCCESS")
 
 
 def verify_release_metadata(release_tag: Optional[str] = None) -> None:
@@ -420,6 +596,24 @@ def official_npm_environment() -> dict[str, str]:
     return environment
 
 
+def prepare_electron_distribution(target_platform: str, environment: dict[str, str]) -> None:
+    """Materialize the locked Electron download before copying its notices."""
+    electron = PROJECT_ROOT / "node_modules" / "electron"
+    install_env = dict(environment)
+    install_env.pop("ELECTRON_OVERRIDE_DIST_PATH", None)
+    install_env.pop("electron_use_remote_checksums", None)
+    install_env.pop("npm_config_electron_use_remote_checksums", None)
+    install_env["ELECTRON_INSTALL_PLATFORM"], install_env["ELECTRON_INSTALL_ARCH"] = {
+        "macos": ("darwin", "arm64"),
+        "windows": ("win32", "x64"),
+    }[target_platform]
+    run_command(["node", str(electron / "install.js")], cwd=PROJECT_ROOT, env=install_env, capture=False)
+    for name in ("LICENSE", "LICENSES.chromium.html"):
+        notice = electron / "dist" / name
+        if not notice.is_file() or notice.stat().st_size == 0:
+            raise RuntimeError(f"Electron distribution is missing its license notice: {name}")
+
+
 def build_electron(target_platform: str = None, install_dependencies: bool = True):
     """
     构建 Electron 应用
@@ -435,7 +629,6 @@ def build_electron(target_platform: str = None, install_dependencies: bool = Tru
         install_npm_deps()
 
     verify_native_backend_bundle(DIST_DIR / "backend" / "soundbot-backend")
-    verify_packaged_models()
 
     # 根据平台选择构建命令（直接调用 electron-builder，避免 npm 脚本循环）
     # 使用 capture=False 实时输出，避免 Windows 编码问题和大缓冲区超时
@@ -443,11 +636,15 @@ def build_electron(target_platform: str = None, install_dependencies: bool = Tru
     # third-party mirror. GitHub Actions already has a clean config, while this
     # explicit environment makes developer builds deterministic as well.
     build_env = official_npm_environment()
+    if target_platform not in {"macos", "windows"}:
+        raise RuntimeError(f"未知构建平台: {target_platform}")
+    prepare_electron_distribution(target_platform, build_env)
 
     if target_platform == "macos":
         log("构建 macOS 应用...")
+        identity = build_env.get("CSC_NAME") or "-"
         run_command(
-            ["npx", "--no-install", "electron-builder", "--mac", "--arm64"],
+            ["npx", "--no-install", "electron-builder", "--mac", "--arm64", f"--config.mac.identity={identity}"],
             cwd=PROJECT_ROOT,
             env=build_env,
             capture=False,
@@ -460,8 +657,6 @@ def build_electron(target_platform: str = None, install_dependencies: bool = Tru
             env=build_env,
             capture=False,
         )
-    else:
-        raise RuntimeError(f"未知构建平台: {target_platform}")
     
     log("Electron 构建完成", "SUCCESS")
 
@@ -480,7 +675,7 @@ def package_version() -> str:
     return version.strip()
 
 
-def verify_build(target_platform: str = None):
+def verify_build(target_platform: str = None, *, with_rust_worker: bool = False):
     """验证构建结果"""
     log("=" * 60)
     log("步骤 3: 验证构建结果")
@@ -554,7 +749,10 @@ def verify_build(target_platform: str = None):
         packaged_models = unpacked_paths[0] / "resources" / "models"
     verify_native_backend_bundle(packaged_backend)
     verify_frozen_runtime_assets(packaged_backend, target_platform)
-    verify_packaged_models(packaged_models)
+    if with_rust_worker:
+        verify_rust_worker(packaged_backend, target_platform)
+    if packaged_models.exists():
+        raise RuntimeError("Core installer unexpectedly contains a model directory")
 
 
 def main():
@@ -600,11 +798,20 @@ def main():
         "--release-tag",
         help="验证构建源与发布标签的版本一致，例如 v0.2.0"
     )
+    parser.add_argument("--with-rust-worker", action="store_true", help="随预览安装包加入 Rust 工作进程")
+    parser.add_argument("--rust-native-preview", action="store_true", help="构建无 Python 的独立 Rust 内测版")
+    parser.add_argument("--native-sqlite-dll", type=Path, help="Windows 独立 Rust 内测版的 SQLite DLL")
+    parser.add_argument("--native-ffmpeg-libs", type=Path, help="独立 Rust 内测版随包分发的 FFmpeg 8 原生库目录")
+    parser.add_argument("--native-output", type=Path, help="为 Rust 内测构建指定独立的输出目录")
     
     args = parser.parse_args()
 
     if args.skip_backend and args.skip_electron:
         parser.error("--skip-backend 与 --skip-electron 不能同时使用")
+    if args.rust_native_preview and (
+        args.with_rust_worker or args.skip_backend or args.clean or args.release_tag
+    ):
+        parser.error("--rust-native-preview 只用于独立内测构建")
     
     try:
         # 仅清理
@@ -614,7 +821,15 @@ def main():
             return
 
         target_platform = resolve_native_target(args.platform)
+        if args.rust_native_preview:
+            build_rust_native_preview(target_platform, skip_electron=args.skip_electron,
+                                      install_dependencies=not args.skip_dependency_install,
+                                      sqlite_dll=args.native_sqlite_dll, ffmpeg_libraries=args.native_ffmpeg_libs,
+                                      output_root=args.native_output)
+            return
         verify_release_metadata(args.release_tag)
+        if not args.skip_electron:
+            run_command([sys.executable, str(PROJECT_ROOT / "scripts" / "prepare_misans.py")])
         
         # 清理旧构建
         clean_build_dirs(preserve_backend=args.skip_backend)
@@ -624,6 +839,8 @@ def main():
             build_backend(install_dependencies=not args.skip_dependency_install)
         else:
             log("跳过后端构建", "WARNING")
+        if args.with_rust_worker:
+            stage_rust_worker(DIST_DIR / "backend" / "soundbot-backend", target_platform)
         
         # 构建 Electron
         if not args.skip_electron:
@@ -636,7 +853,10 @@ def main():
         
         # 验证构建结果
         if not args.skip_electron:
-            verify_build(target_platform)
+            if args.with_rust_worker:
+                verify_build(target_platform, with_rust_worker=True)
+            else:
+                verify_build(target_platform)
         
         log("=" * 60)
         log("🎉 构建成功！", "SUCCESS")

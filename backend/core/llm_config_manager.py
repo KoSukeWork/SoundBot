@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 # SoundBot - AI 音效管理器
-# Copyright (C) 2026 Nagisa_Huckrick (胡杨)
+# Copyright (C) 2026 Huckrick and SoundBot contributors
 #
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -19,7 +19,7 @@ LLM 和 Embedding 配置管理器
 
 集中管理 LLM 模型和 Embedding 模型的配置，支持：
 - 本地模型：LM Studio、Ollama
-- 外部 API：OpenAI、Azure OpenAI、Gemini、Kimi、Anthropic、DeepSeek、SiliconFlow 等
+- 外部 API：通过可配置的服务适配器访问
 - 默认配置：CLAP 模型（写死）
 """
 
@@ -287,7 +287,7 @@ LLM_PROVIDER_META: Dict[str, Dict[str, Any]] = {
     "custom": {
         "name": "自定义 API",
         "icon": "settings",
-        "default_url": "https://your-api.com/v1",
+        "default_url": "https://provider.example.invalid/v1",
         "need_api_key": True,
         "auth_type": "bearer",
         "default_model": "",
@@ -390,7 +390,7 @@ DEFAULT_CONFIG = {
             "model": "Qwen/Qwen2.5-7B-Instruct",
         },
         "custom": {
-            "base_url": "https://your-api.com/v1",
+            "base_url": "https://provider.example.invalid/v1",
             "api_key": "",
             "model": "",
         },
@@ -479,19 +479,16 @@ class LLMConfigManager:
             try:
                 with open(self._config_path, 'r', encoding='utf-8') as f:
                     loaded = json.load(f)
-                # 合并默认配置，确保所有字段都存在
-                merged = self._normalize_provider_selection(
-                    self._merge_config(DEFAULT_CONFIG, loaded)
-                )
+                merged = self._normalize_provider_selection(self._merge_config(DEFAULT_CONFIG, loaded))
                 if _contains_plaintext_secret(loaded):
+                    if os.environ.get("SOUNDBOT_REQUIRE_DESKTOP_TOKEN") == "1":
+                        # The desktop migrates legacy credentials on an explicit
+                        # assistant action. Reading settings must not discard them.
+                        return _config_for_disk(merged)
                     logger.warning(
                         "检测到旧版明文 AI 密钥；已仅加载到当前进程内存并从 JSON 配置移除"
                     )
-                # Always rewrite through the redacting serializer.  This
-                # also removes empty legacy api_key placeholders.  It must run
-                # after the read handle closes: Windows refuses to replace an
-                # open file, and that failure used to reset the user's config
-                # to defaults on every start.
+                # Windows cannot replace the settings file while the read handle is open.
                 self._save_config(merged)
                 return merged
             except Exception as e:
@@ -861,20 +858,10 @@ class LLMConfigManager:
         """
         provider = provider or self.get_embedding_provider()
         
-        # CLAP is local, but it is not "always available": packaged installs
-        # are allowed to start before the optional model bundle is installed.
         if provider == EmbeddingProvider.DEFAULT:
-            from core.embedder import is_embedder_loaded
+            return {"success": False, "message": "当前版本使用本地关键词索引",
+                    "code": "semantic_disabled", "retryable": False}
 
-            model_path = Path(config.get_clap_model_name())
-            available = model_path.exists() or is_embedder_loaded()
-            return {
-                "success": available,
-                "message": "默认 CLAP 模型已就绪" if available else "CLAP 模型尚未安装或加载",
-                "code": None if available else "model_unavailable",
-                "retryable": not available,
-            }
-        
         provider_config = self.resolve_embedding_provider_config(provider, provider_config)
         
         base_url = provider_config.get("base_url", "")

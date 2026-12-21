@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
 # SoundBot - AI 音效管理器
-# Copyright (C) 2026 Nagisa_Huckrick (胡杨)
+# Copyright (C) 2026 Huckrick and SoundBot contributors
 
 """AI intent routing with deterministic search fallback and project isolation."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from typing import Any, AsyncGenerator, Dict, List, Literal, Optional
@@ -14,17 +15,26 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 
 import config
 from core.llm_client import get_llm_client
-from core.search_engine import get_optimized_searcher_sync, reset_optimized_searcher
-from core.searcher import SearchResult
+from core.catalog import list_items
+from core.database import get_db_manager
+from models.schemas import UILocale
 logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = """你是 SoundBot 音效管理器的智能助手。
 判断用户消息是闲聊还是找音效，只返回一个 JSON 对象。
-找音效: {"type":"search","keywords":["grenade explosion","grenade blast"],"response":"简短说明"}
+找音效: {"type":"search","keywords":["english keyword"],"response":"简短说明"}
 闲聊: {"type":"chat","response":"简短回复"}
-type 只能是 search 或 chat；search 必须提供非空 keywords。
-keywords 是同一个需求的 1 到 3 种英文说法，最贴切的放最前面。每一项都单独搜索，
-所以每一项都要是完整的短语，不要把一个短语拆成单词，也不要加入更宽泛的说法。"""
+type 只能是 search 或 chat；search 必须提供非空 keywords。"""
+
+
+REPLY_LANGUAGES: dict[UILocale, str] = {
+    "zh-CN": "Simplified Chinese",
+    "zh-TW": "Traditional Chinese as used in Taiwan",
+    "ja": "Japanese",
+    "en": "English",
+    "pt-BR": "Brazilian Portuguese",
+    "es": "Spanish",
+}
 
 
 class IntentResult(BaseModel):
@@ -48,8 +58,6 @@ class AIChatService:
     def __init__(self, project_id: Optional[str] = None):
         self._project_id = str(project_id) if project_id else None
         self._llm_client = None
-        self._searchers: Dict[str, Any] = {}
-        self._searcher_signatures: Dict[str, str] = {}
 
     def _resolve_project(self, project_id: Optional[str] = None) -> str:
         return str(project_id or self._project_id or config.CURRENT_PROJECT_ID)
@@ -68,57 +76,8 @@ class AIChatService:
             self._llm_client = get_llm_client()
         return self._llm_client
 
-    def get_searcher(self, project_id: Optional[str] = None):
-        resolved = self._resolve_project(project_id)
-        from core.database import get_db_manager
-
-        db_manager = get_db_manager()
-        audio_manifest = db_manager.get_index_manifest(resolved, "audio_vector") or {}
-        text_manifest = db_manager.get_index_manifest(resolved, "text_vector") or {}
-        audio_collection = audio_manifest.get("collection_name") or "audio_embeddings"
-        text_collection = (
-            text_manifest.get("collection_name") or "text_metadata_embeddings"
-        )
-        revision = int(audio_manifest.get("revision", 0)) + int(
-            text_manifest.get("revision", 0)
-        )
-        fingerprint = "|".join(
-            filter(
-                None,
-                (
-                    audio_manifest.get("engine_fingerprint"),
-                    text_manifest.get("engine_fingerprint"),
-                ),
-            )
-        ) or None
-        signature = json.dumps(
-            {
-                "audio": audio_collection,
-                "text": text_collection,
-                "revision": revision,
-                "fingerprint": fingerprint,
-            },
-            sort_keys=True,
-        )
-        if self._searcher_signatures.get(resolved) != signature:
-            self._searchers[resolved] = get_optimized_searcher_sync(
-                project_id=resolved,
-                collection_name=audio_collection,
-                text_collection_name=text_collection,
-                index_revision=revision,
-                model_fingerprint=fingerprint,
-            )
-            self._searcher_signatures[resolved] = signature
-        return self._searchers[resolved]
-
-    @property
-    def searcher(self):
-        return self.get_searcher()
-
     def reload(self) -> None:
         self._llm_client = None
-        self._searchers.clear()
-        self._searcher_signatures.clear()
 
     @staticmethod
     def _prepare_messages(
@@ -143,54 +102,50 @@ class AIChatService:
         self,
         message: str,
         conversation_history: Optional[List[Dict[str, str]]] = None,
-        top_k: int = 400,
+        top_k: int = 20,
         threshold: float = 0.1,
         project_id: Optional[str] = None,
+        locale: Optional[UILocale] = None,
+        *,
+        catalog_view: bool = False,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         bound_project = self._resolve_project(project_id)
         try:
             yield {"type": "thinking", "content": "..."}
-            fallback_reason = None
-            if self.llm_client.is_available:
-                try:
+            intent = IntentResult(type="search", keywords=[message])
+            try:
+                if self.llm_client.is_available:
                     intent = await self._ask_llm(message, conversation_history)
-                except Exception as exc:
-                    logger.warning("意图模型不可用，直接搜索原始查询: %s", exc)
-                    fallback_reason = f"模型调用失败：{exc}"
-            else:
-                fallback_reason = "没有可用的对话模型配置"
-            if fallback_reason:
-                # The raw-text search still runs, but never as if the model had
-                # understood the request.
-                intent = IntentResult(
-                    type="search", keywords=[message], response=f"正在搜索: {message}"
-                )
-                yield {
-                    "type": "warning",
-                    "code": "llm_fallback",
-                    "content": f"{fallback_reason}。下面是按原文「{message}」直接搜索的结果，可能不准。",
-                }
+            except Exception as exc:
+                logger.warning("意图模型不可用，直接搜索原始查询: %s", exc)
 
             if intent.type == "chat":
-                response = await self._generate_chat_response(message, conversation_history)
-                yield {"type": "chat", "content": response}
+                response = await self._generate_chat_response(message, conversation_history, locale=locale)
+                if response:
+                    yield {"type": "chat", "content": response}
+                else:
+                    yield {"type": "error", "code": "assistant_unavailable", "retryable": True}
                 return
 
             query = " ".join(intent.keywords).strip() or message
+            if catalog_view:
+                yield {"type": "catalog_query", "query": query[:300], "project_id": bound_project}
+                return
+
             yield {
                 "type": "searching",
                 "query": query,
                 "content": intent.response or f"正在搜索: {query}",
             }
             results = await self._search(
-                intent.keywords or [message], top_k, threshold, project_id=bound_project
+                query, top_k, threshold, project_id=bound_project
             )
             serialized = []
             for result in results:
                 item = (
                     result.model_dump()
                     if hasattr(result, "model_dump")
-                    else result.dict()
+                    else dict(result)
                 )
                 metadata = dict(item.get("metadata") or {})
                 # Stable IDs are required by playback-source and waveform APIs.
@@ -198,13 +153,11 @@ class AIChatService:
                 # exposing the public field consumed by the renderer.
                 item["file_id"] = metadata.get("file_id")
                 serialized.append(item)
-            summary = self._make_summary(message, results)
             yield {
                 "type": "results",
                 "results": serialized,
                 "count": len(results),
-                "summary": f"（按原文直接搜索）{summary}" if fallback_reason else summary,
-                "fallback": bool(fallback_reason),
+                "summary": self._make_summary(message, results),
                 "project_id": bound_project,
             }
         except Exception as exc:
@@ -258,56 +211,40 @@ class AIChatService:
                 raise RuntimeError(chunk.get("message", chunk.get("content", "LLM 错误")))
         try:
             result = IntentResult.model_validate(self._extract_json(full_response))
+            if result.type == "search" and not result.keywords:
+                result.keywords = [message]
+            return result
         except (ValidationError, ValueError) as exc:
-            excerpt = " ".join(full_response.split())[:200]
-            raise RuntimeError(f"模型返回的内容不是要求的 JSON：{excerpt or '（空）'}") from exc
-        if result.type == "search" and not result.keywords:
-            result.keywords = [message]
-        return result
+            logger.warning("意图 JSON 无效，回退原始查询: %s", exc)
+            return IntentResult(type="search", keywords=[message], response=f"搜索: {message}")
 
-    async def _search(
-        self,
-        keywords: List[str],
-        top_k: int,
-        threshold: float,
-        *,
-        project_id: Optional[str] = None,
-    ) -> List[SearchResult]:
-        # Errors propagate to chat(), which reports them; an empty list here
-        # would read as "nothing found".
-        searcher = self.get_searcher(project_id)
-        results, stats = await searcher.search_async(
-            query=keywords[0],
-            alternatives=keywords[1:],
-            top_k=top_k,
-            min_similarity=threshold,
-            use_cache=True,
+    async def _search(self, query: str, top_k: int, threshold: float, *,
+                      project_id: Optional[str] = None) -> List[dict]:
+        page = await asyncio.to_thread(
+            list_items, get_db_manager(), self._resolve_project(project_id),
+            query=query, limit=top_k,
         )
-        logger.info(
-            "AI 搜索 %s: project=%s count=%s cache=%s",
-            keywords,
-            self._resolve_project(project_id),
-            len(results),
-            stats.get("cache_hit", False),
-        )
-        return results
+        return [
+            {**row, "file_path": row["path"], "similarity": min(1.0, abs(row["rank"])),
+             "metadata": {"file_id": row["id"], "sample_rate": row["sample_rate"],
+                          "channels": row["channels"], "tags": row["tags"]}}
+            for row in page["files"]
+        ]
 
-    def _make_summary(self, query: str, results: List[SearchResult]) -> str:
-        count = len(results)
-        if count == 0:
-            return f"没找到「{query}」相关的音效，换个词试试？"
-        if count == 1:
-            return f"找到 1 个音效: {results[0].filename}"
-        return f"找到 {count} 个相关音效"
+    def _make_summary(self, query: str, results: List[dict]) -> str:
+        return f"找到 {len(results)} 个相关音效" if results else f"没找到「{query}」相关的音效"
 
     async def _generate_chat_response(
-        self, message: str, history: Optional[List[Dict[str, str]]] = None
+        self, message: str, history: Optional[List[Dict[str, str]]] = None, *,
+        locale: Optional[UILocale] = None,
     ) -> str:
         messages = self._prepare_messages(message, history, limit=10)
+        reply_language = REPLY_LANGUAGES.get(locale) if locale else None
+        language_instruction = f"Reply in {reply_language}." if reply_language else "Reply in the user's language."
         full_response = ""
         async for chunk in self.llm_client.chat(
             messages=messages,
-            system_prompt="你是一个有帮助的 AI 助手。请简洁、直接地回答用户。",
+            system_prompt=f"You are the SoundBot assistant. Answer briefly and directly. {language_instruction}",
             temperature=0.7,
             max_tokens=512,
             stream=True,
@@ -315,8 +252,9 @@ class AIChatService:
             if chunk["type"] == "content":
                 full_response += chunk["content"]
             elif chunk["type"] == "error":
-                raise RuntimeError(f"模型调用失败：{chunk.get('message', chunk.get('content', 'LLM 错误'))}")
-        return full_response.strip() or "你好！需要找什么音效吗？"
+                logger.warning("Assistant reply failed: %s", chunk.get("message") or chunk.get("content"))
+                return ""
+        return full_response.strip()
 
 
 async def stream_to_sse(
@@ -354,9 +292,7 @@ def reset_ai_chat_service(project_id: Optional[str] = None) -> None:
         for service in _ai_chat_services.values():
             service.reload()
         _ai_chat_services.clear()
-        reset_optimized_searcher()
         return
     service = _ai_chat_services.pop(str(project_id), None)
     if service is not None:
         service.reload()
-    reset_optimized_searcher(str(project_id))

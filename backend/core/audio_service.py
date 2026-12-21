@@ -12,17 +12,21 @@ unrelated libsndfile codec matrix.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from concurrent.futures import Future
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
 from hashlib import sha256
 import logging
 import math
 import os
 from pathlib import Path
+import re
 import tempfile
 import threading
 from typing import Any, Dict, Iterable, Mapping, Optional
 
 import numpy as np
+from . import rust_worker
 
 try:  # Backend is launched with backend/ on sys.path in production.
     from config import (
@@ -79,12 +83,6 @@ class AudioServiceError(RuntimeError):
             'details': self.details,
         }
 
-    def __reduce__(self):
-        # Process-pool failures must retain structured error metadata without
-        # breaking the result channel (RuntimeError.args contains only message).
-        return (type(self), (self.code, self.message),
-                {'retryable': self.retryable, 'details': self.details})
-
 
 @dataclass(frozen=True)
 class FileFingerprint:
@@ -117,6 +115,7 @@ class AudioMetadata:
     channels: int
     format: str
     codec: str = ''
+    tags: Dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -149,37 +148,6 @@ class WaveformResult:
         }
 
 
-class AdaptiveResampler:
-    """An ``AudioResampler`` that follows input format changes mid-stream.
-
-    Joined MP3s and corrupt headers can change the sample rate or layout
-    partway through a file, which a plain ``AudioResampler`` rejects.
-    """
-
-    def __init__(self, **options: Any) -> None:
-        self._options = options
-        self._resampler = None
-        self._input = None
-
-    def resample(self, frame: Any) -> list[Any]:
-        if frame is None:
-            return self._flush()
-        output = []
-        key = (frame.format.name, frame.layout.name, frame.sample_rate)
-        if key != self._input:
-            output.extend(self._flush())
-            self._resampler = _av.AudioResampler(**self._options)
-            self._input = key
-        output.extend(AudioService._iter_av_frames(self._resampler.resample(frame)))
-        return output
-
-    def _flush(self) -> list[Any]:
-        if self._resampler is None:
-            return []
-        resampler, self._resampler, self._input = self._resampler, None, None
-        return list(AudioService._iter_av_frames(resampler.resample(None)))
-
-
 class AudioService:
     """Thread-safe facade around stateless decoders and a bounded WAV cache."""
 
@@ -190,6 +158,7 @@ class AudioService:
         waveform_work_dir: Optional[os.PathLike[str] | str] = None,
         playback_cache_max_bytes: int = PLAYBACK_WAV_CACHE_MAX_BYTES,
         playback_cache_max_files: int = PLAYBACK_WAV_CACHE_MAX_FILES,
+        manage_temporary: bool = False,
     ) -> None:
         if playback_cache_max_bytes < 1 or playback_cache_max_files < 1:
             raise ValueError('playback cache limits must be positive')
@@ -212,6 +181,9 @@ class AudioService:
         self.playback_cache_max_bytes = playback_cache_max_bytes
         self.playback_cache_max_files = playback_cache_max_files
         self._cache_lock = threading.RLock()
+        self._active_cache: dict[Path, int] = {}
+        self._transcodes: dict[Path, Future[Path]] = {}
+        self._manage_temporary = manage_temporary
 
     @staticmethod
     def is_supported(path: os.PathLike[str] | str) -> bool:
@@ -270,18 +242,42 @@ class AudioService:
         stat = source.stat()
         return FileFingerprint(size=stat.st_size, mtime_ns=stat.st_mtime_ns)
 
-    def probe(self, path: os.PathLike[str] | str, *, container=None) -> AudioMetadata:
+    def probe(self, path: os.PathLike[str] | str, *, rust=True) -> AudioMetadata:
         source = self._validate_source(path)
+        migrated = rust_worker.probe(source) if rust else None
+        if migrated is not None:
+            return AudioMetadata(**migrated)
         self._require_pyav()
         try:
-            return (self._metadata_from_container(source, container) if container is not None
-                    else self._probe_with_pyav(source))
+            return self._probe_with_pyav(source)
         except Exception as exc:
             raise AudioServiceError(
                 'audio_probe_failed',
                 f'Unable to read audio metadata: {source.name}',
-                details={'path': str(source), 'decoder': 'pyav'},
+                details={'path': str(source), 'decoder': 'pyav', 'reason': self._safe_error(exc)},
             ) from exc
+
+    def artwork(self, path: os.PathLike[str] | str):
+        """Read a bounded display image from the audio file's embedded artwork."""
+        from .source_metadata import read_artwork
+
+        source = self._validate_source(path)
+        self._require_pyav()
+        try:
+            return read_artwork(source, _av)
+        except (OSError, ValueError, _av.FFmpegError) as exc:
+            raise AudioServiceError('artwork_unavailable', 'Unable to read embedded artwork') from exc
+
+    def details(self, path: os.PathLike[str] | str) -> Dict[str, Any]:
+        """Read original file metadata for the details panel on demand."""
+        from .source_metadata import read_details
+
+        source = self._validate_source(path)
+        self._require_pyav()
+        try:
+            return read_details(source, _av)
+        except (OSError, ValueError, _av.FFmpegError) as exc:
+            raise AudioServiceError('audio_probe_failed', 'Unable to read audio metadata') from exc
 
     def decode(
         self,
@@ -308,12 +304,17 @@ class AudioService:
                 details={'path': str(source), 'decoder': 'pyav'},
             ) from exc
 
-    def waveform(self, path: os.PathLike[str] | str, *, cancel=None) -> WaveformResult:
+    def waveform(self, path: os.PathLike[str] | str) -> WaveformResult:
         """Return exactly 2,000 deterministic normalised mono peaks."""
         source = self._validate_source(path)
+        migrated = rust_worker.waveform(source, WAVEFORM_PEAK_COUNT)
+        if migrated is not None:
+            rate = migrated["sample_rate"]
+            return WaveformResult(peaks=migrated["peaks"], duration=migrated["frames"] / rate,
+                                  sample_rate=rate, fingerprint=self.fingerprint(source))
         self._require_pyav()
         try:
-            return self._waveform_with_pyav_streaming(source, cancel=cancel)
+            return self._waveform_with_pyav_streaming(source)
         except Exception as exc:
             raise AudioServiceError(
                 'waveform_decode_failed',
@@ -321,21 +322,38 @@ class AudioService:
                 details={'path': str(source), 'decoder': 'pyav'},
             ) from exc
 
-    def _waveform_with_pyav_streaming(self, source: Path, *, cancel=None) -> WaveformResult:
+    def _waveform_with_pyav_streaming(self, source: Path) -> WaveformResult:
         """Decode mono frames through a bounded temporary file.
 
         This keeps waveform memory usage essentially constant for long files
         while retaining exact equal-width bins over the fully decoded stream.
         """
-        temp_root = self.waveform_work_dir
-        temp_root.mkdir(parents=True, exist_ok=True)
-        fd, raw_path = tempfile.mkstemp(prefix="waveform-", suffix=".f32", dir=temp_root)
-        temp_path = Path(raw_path)
+        with self._temporary(self.waveform_work_dir, "f32") as temp_path:
+            return self._waveform_from_frames(source, temp_path)
+
+    @contextmanager
+    def _temporary(self, directory: Path, extension: str):
+        directory.mkdir(parents=True, exist_ok=True)
+        if self._manage_temporary:
+            from core.delivery import staging
+
+            with staging(directory, extension) as path:
+                yield path
+            return
+        fd, name = tempfile.mkstemp(suffix=f".{extension}", dir=directory)
+        os.close(fd)
+        path = Path(name)
+        try:
+            yield path
+        finally:
+            path.unlink(missing_ok=True)
+
+    def _waveform_from_frames(self, source: Path, temp_path: Path) -> WaveformResult:
         frame_count = 0
         sample_rate = 0
         mapped = None
         try:
-            with os.fdopen(fd, "wb") as sink, _av.open(str(source), mode="r", metadata_errors="replace") as container:
+            with temp_path.open("wb") as sink, _av.open(str(source), mode="r", metadata_errors="replace") as container:
                 stream = next(
                     (item for item in container.streams if item.type == "audio"), None
                 )
@@ -348,7 +366,7 @@ class AudioService:
                 )
                 if sample_rate < 1:
                     raise ValueError("audio stream has no sample rate")
-                resampler = AdaptiveResampler(
+                resampler = _av.AudioResampler(
                     format="fltp", layout="mono", rate=sample_rate
                 )
 
@@ -361,21 +379,19 @@ class AudioService:
                         values = np.nan_to_num(
                             values, copy=False, nan=0.0, posinf=1.0, neginf=-1.0
                         )
-                        sink.write(values.tobytes())
+                        values.tofile(sink)
                         frame_count += int(values.size)
 
-                for frame in self._decode_audio_frames(container, stream):
-                    if cancel is not None and cancel.is_set():
-                        from core.index_audio import IndexWorkCancelled
-                        raise IndexWorkCancelled()
+                for frame in container.decode(stream):
                     write_frames(resampler.resample(frame))
                 write_frames(resampler.resample(None))
                 sink.flush()
 
             if frame_count:
-                from core.index_audio import file_peaks
-                with temp_path.open('rb') as stream:
-                    peaks = file_peaks(stream, frame_count, cancel)
+                mapped = np.memmap(
+                    temp_path, dtype=np.float32, mode="r", shape=(frame_count,)
+                )
+                peaks = self._fixed_peaks_bounded(mapped, WAVEFORM_PEAK_COUNT)
             else:
                 peaks = [0.0] * WAVEFORM_PEAK_COUNT
             return WaveformResult(
@@ -387,68 +403,107 @@ class AudioService:
         finally:
             if mapped is not None:
                 del mapped
-            try:
-                temp_path.unlink(missing_ok=True)
-            except OSError:
-                logger.debug("Unable to remove waveform work file %s", temp_path)
+
+    def _cache_path(self, source: Path) -> Path:
+        source_key = sha256(str(source).encode('utf-8', errors='surrogatepass')).hexdigest()[:20]
+        return self.playback_cache_dir / f'{source_key}-{self.fingerprint(source).key}.wav'
+
+    @contextmanager
+    def playback_cache_lease(self, source: Path):
+        target = self._cache_path(self._validate_source(source))
+        with self._cache_lock:
+            if not target.is_symlink() and target.is_file() and target.stat().st_size > 44:
+                self._register_cache(target)
+                self._active_cache[target] = self._active_cache.get(target, 0) + 1
+                self._touch(target)
+            else:
+                target = None
+        try:
+            yield target
+        finally:
+            if target is not None:
+                with self._cache_lock:
+                    self._active_cache[target] -= 1
+                    if not self._active_cache[target]:
+                        del self._active_cache[target]
+
+    def _register_cache(self, target: Path) -> None:
+        if self._manage_temporary:
+            from core.delivery import initialize
+            from core.database import get_db_manager
+
+            with get_db_manager().get_cursor() as cur:
+                initialize(cur)
+                cur.execute("INSERT OR IGNORE INTO render_files(path,state) VALUES (?,'playback')", (str(target),))
 
     def prepare_playback_wav(self, path: os.PathLike[str] | str) -> Path:
         """Create/reuse an atomic, fingerprinted WAV and enforce disk LRU limits."""
         source = self._validate_source(path)
-        fingerprint = self.fingerprint(source)
-        source_key = sha256(str(source).encode('utf-8', errors='surrogatepass')).hexdigest()[:20]
-        target = self.playback_cache_dir / f'{source_key}-{fingerprint.key}.wav'
+        target = self._cache_path(source)
 
         with self._cache_lock:
             self.playback_cache_dir.mkdir(parents=True, exist_ok=True)
-            if target.is_file() and target.stat().st_size > 44:
+            if not target.is_symlink() and target.is_file() and target.stat().st_size > 44:
                 if target.stat().st_size <= self.playback_cache_max_bytes:
+                    self._register_cache(target)
                     self._touch(target)
                     self._prune_playback_cache(protected=target)
                     return target
                 target.unlink(missing_ok=True)
+            existing = self._transcodes.get(target)
+            if existing is None:
+                pending = self._transcodes[target] = Future()
+        if existing is not None:
+            return existing.result()
 
-            decoded = self.decode(source, mono=False)
-            temp_path: Optional[Path] = None
-            try:
-                fd, raw_temp_path = tempfile.mkstemp(
-                    prefix=f'.{target.stem}-', suffix='.tmp.wav', dir=self.playback_cache_dir
-                )
-                os.close(fd)
-                temp_path = Path(raw_temp_path)
-                self._write_wav(temp_path, decoded.samples, decoded.sample_rate)
-                os.replace(temp_path, target)
-                temp_path = None
-            except AudioServiceError:
-                raise
-            except Exception as exc:
-                raise AudioServiceError(
-                    'playback_transcode_failed',
-                    f'Unable to create playback WAV: {source.name}',
-                    details={'path': str(source), 'reason': self._safe_error(exc)},
-                ) from exc
-            finally:
-                if temp_path is not None:
-                    try:
-                        temp_path.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-
-            self._touch(target)
-            self._prune_playback_cache(protected=target)
-            if target.stat().st_size > self.playback_cache_max_bytes:
-                size = target.stat().st_size
-                target.unlink(missing_ok=True)
-                raise AudioServiceError(
-                    'playback_cache_limit_exceeded',
-                    'Playback WAV is larger than the configured cache limit',
-                    details={
-                        'path': str(source),
-                        'wav_size': size,
-                        'cache_limit': self.playback_cache_max_bytes,
-                    },
-                )
+        try:
+            with self._temporary(self.playback_cache_dir, "wav") as stage:
+                self._write_playback_wav(source, stage)
+                if self._cache_path(source) != target:
+                    raise AudioServiceError('audio_source_changed', '源文件在渲染期间发生变化')
+                with self._cache_lock:
+                    self._register_cache(target)
+                    os.replace(stage, target)
+                    self._touch(target)
+                    self._prune_playback_cache(protected=target)
+            pending.set_result(target)
             return target
+        except Exception as exc:
+            error = exc if isinstance(exc, AudioServiceError) else AudioServiceError(
+                'playback_transcode_failed',
+                f'Unable to create playback WAV: {source.name}',
+                details={'path': str(source), 'reason': self._safe_error(exc)},
+            )
+            pending.set_exception(error)
+            if error is exc:
+                raise
+            raise error from exc
+        finally:
+            with self._cache_lock:
+                self._transcodes.pop(target, None)
+
+    def _write_playback_wav(self, source: Path, stage: Path) -> None:
+        import wave
+        from itertools import chain
+
+        self._require_pyav()
+        max_bytes = min(self.playback_cache_max_bytes, 0xffffffff + 8)
+        with self._decoded_blocks(source) as (rate, blocks):
+            first = next(blocks, None)
+            if first is None:
+                raise ValueError('decoder produced an empty WAV')
+            channels = first.shape[1]
+            size = 44
+            with wave.open(str(stage), 'wb') as output:
+                output.setparams((channels, 2, rate, 0, 'NONE', 'not compressed'))
+                for block in chain((first,), blocks):
+                    size += block.size * 2
+                    if size > max_bytes:
+                        raise AudioServiceError(
+                            'playback_cache_limit_exceeded', 'Playback WAV is larger than the configured cache limit',
+                            details={'path': str(source), 'wav_size': size, 'cache_limit': max_bytes},
+                        )
+                    output.writeframesraw(self._encode_wave_samples(block))
 
     def export_wav(
         self,
@@ -533,42 +588,37 @@ class AudioService:
 
     @staticmethod
     def _probe_with_pyav(source: Path) -> AudioMetadata:
-        # Legacy WAV tags may contain GBK or arbitrary non-UTF-8 bytes. This
-        # relaxes text decoding only; container/audio errors still propagate.
-        with _av.open(str(source), mode='r', metadata_errors='replace') as container:
-            return AudioService._metadata_from_container(source, container)
+        # The pinned PyAV version defaults to strict UTF-8 for tags. Older
+        # WAV INFO/bext chunks can contain valid audio and legacy tag bytes.
+        with _av.open(str(source), mode='r', timeout=(4.0, 4.0), metadata_errors='replace') as container:
+            stream = next((item for item in container.streams if item.type == 'audio'), None)
+            if stream is None:
+                raise ValueError('container has no audio stream')
+            context = stream.codec_context
+            sample_rate = int(getattr(context, 'sample_rate', 0) or getattr(stream, 'rate', 0) or 0)
+            channels = int(getattr(context, 'channels', 0) or 0)
+            if not channels and getattr(stream, 'layout', None) is not None:
+                channels = len(stream.layout.channels)
+            duration = 0.0
+            if stream.duration is not None and stream.time_base is not None:
+                duration = float(stream.duration * stream.time_base)
+            elif container.duration is not None:
+                duration = float(container.duration / _av.time_base)
+            codec = getattr(context, 'name', '') or ''
+            if sample_rate < 1 or channels < 1:
+                raise ValueError('audio stream has incomplete channel or sample-rate metadata')
+            return AudioMetadata(
+                duration=max(0.0, duration),
+                sample_rate=sample_rate,
+                channels=channels,
+                format=source.suffix.lower().lstrip('.'),
+                codec=codec,
+                tags={**container.metadata, **stream.metadata},
+            )
 
     @staticmethod
-    def _metadata_from_container(source: Path, container) -> AudioMetadata:
-        stream = next((item for item in container.streams if item.type == 'audio'), None)
-        if stream is None:
-            raise ValueError('container has no audio stream')
-        context = stream.codec_context
-        sample_rate = int(getattr(context, 'sample_rate', 0) or getattr(stream, 'rate', 0) or 0)
-        channels = int(getattr(context, 'channels', 0) or 0)
-        if not channels and getattr(stream, 'layout', None) is not None:
-            channels = len(stream.layout.channels)
-        duration = 0.0
-        if stream.duration is not None and stream.time_base is not None:
-            duration = float(stream.duration * stream.time_base)
-        elif container.duration is not None:
-            duration = float(container.duration / _av.time_base)
-        codec = getattr(context, 'name', '') or ''
-        if sample_rate < 1 or channels < 1:
-            raise ValueError('audio stream has incomplete channel or sample-rate metadata')
-        return AudioMetadata(
-            duration=max(0.0, duration),
-            sample_rate=sample_rate,
-            channels=channels,
-            format=source.suffix.lower().lstrip('.'),
-            codec=codec,
-        )
-
-    @staticmethod
-    def _decode_with_pyav(
-        source: Path, target_sample_rate: Optional[int], mono: bool
-    ) -> DecodedAudio:
-        chunks: list[np.ndarray] = []
+    @contextmanager
+    def _decoded_blocks(source: Path, target_sample_rate: Optional[int] = None, mono: bool = False):
         with _av.open(str(source), mode='r', metadata_errors='replace') as container:
             stream = next((item for item in container.streams if item.type == 'audio'), None)
             if stream is None:
@@ -586,21 +636,23 @@ class AudioService:
             if not layout:
                 channel_count = int(getattr(stream.codec_context, 'channels', 0) or 1)
                 layout = 'mono' if channel_count == 1 else 'stereo'
-            resampler = AdaptiveResampler(format='fltp', layout=layout, rate=output_rate)
+            resampler = _av.AudioResampler(format='fltp', layout=layout, rate=output_rate)
 
-            for frame in AudioService._decode_audio_frames(container, stream):
-                converted = resampler.resample(frame)
-                for output_frame in AudioService._iter_av_frames(converted):
-                    array = np.asarray(output_frame.to_ndarray(), dtype=np.float32)
-                    if array.ndim == 1:
-                        array = array[np.newaxis, :]
-                    chunks.append(array.T.copy())
-            for output_frame in AudioService._iter_av_frames(resampler.resample(None)):
-                array = np.asarray(output_frame.to_ndarray(), dtype=np.float32)
-                if array.ndim == 1:
-                    array = array[np.newaxis, :]
-                chunks.append(array.T.copy())
+            def blocks():
+                for frame in container.decode(stream):
+                    for converted in AudioService._iter_av_frames(resampler.resample(frame)):
+                        yield converted.to_ndarray().T
+                for converted in AudioService._iter_av_frames(resampler.resample(None)):
+                    yield converted.to_ndarray().T
 
+            yield output_rate, blocks()
+
+    @staticmethod
+    def _decode_with_pyav(
+        source: Path, target_sample_rate: Optional[int], mono: bool
+    ) -> DecodedAudio:
+        with AudioService._decoded_blocks(source, target_sample_rate, mono) as (output_rate, blocks):
+            chunks = [block.copy() for block in blocks]
         samples = (
             np.concatenate(chunks, axis=0)
             if chunks
@@ -614,43 +666,6 @@ class AudioService:
             channels=channels,
             duration=float(samples.shape[0] / output_rate),
         )
-
-    @staticmethod
-    def _decode_audio_frames(container, stream) -> Iterable[Any]:
-        """Decode ``stream``, skipping packets the codec rejects as invalid.
-
-        Library MP3s often carry a few corrupt frames. Players conceal them,
-        but ``container.decode`` raises on the first one and loses the whole
-        file. When rejected packets are not a clear minority the codec's own
-        error still propagates, so garbage is never indexed as audio.
-        """
-        context = stream.codec_context
-        channels = context.layout.channels
-        # Some WMA streams declare a channel count without an order. A second
-        # resampler fed the same frame then fails with EINVAL, so give the
-        # decoder the standard layout before it opens, as the ffmpeg CLI does.
-        if len(channels) in (1, 2) and all(channel.name == 'NONE' for channel in channels):
-            context.layout = 'mono' if len(channels) == 1 else 'stereo'
-        decoded = rejected = 0
-        first_error = None
-        for packet in container.demux(stream):
-            try:
-                frames = packet.decode()
-            except _av.InvalidDataError as exc:
-                rejected += 1
-                if first_error is None:
-                    first_error = exc
-                continue
-            if packet.size:
-                decoded += 1
-            yield from frames
-        if rejected:
-            if rejected >= decoded:
-                raise first_error
-            logger.info(
-                'Skipped %d corrupt packet(s) of %d in %s',
-                rejected, decoded + rejected, getattr(container, 'name', ''),
-            )
 
     @staticmethod
     def _iter_av_frames(value: Any) -> Iterable[Any]:
@@ -687,7 +702,7 @@ class AudioService:
         return np.clip(peaks, 0.0, 1.0).astype(float).tolist()
 
     @staticmethod
-    def _fixed_peaks_bounded(samples: np.ndarray, count: int, *, cancel=None) -> list[float]:
+    def _fixed_peaks_bounded(samples: np.ndarray, count: int) -> list[float]:
         """Compute fixed peaks without materialising an absolute-value copy."""
         size = int(samples.size)
         if size == 0:
@@ -695,9 +710,6 @@ class AudioService:
         boundaries = np.linspace(0, size, count + 1, dtype=np.int64)
         peaks = np.zeros(count, dtype=np.float32)
         for index in range(count):
-            if cancel is not None and cancel.is_set():
-                from core.index_audio import IndexWorkCancelled
-                raise IndexWorkCancelled()
             start, end = int(boundaries[index]), int(boundaries[index + 1])
             if end <= start:
                 value = float(samples[min(start, size - 1)])
@@ -719,16 +731,19 @@ class AudioService:
     def _write_wav(path: Path, samples: np.ndarray, sample_rate: int) -> None:
         import wave
 
-        values = AudioService._sanitise_samples(samples)
-        pcm = np.clip(values, -1.0, 1.0)
-        pcm = np.rint(pcm * 32767.0).astype('<i2', copy=False)
         with wave.open(str(path), 'wb') as output:
-            output.setnchannels(int(values.shape[1]))
+            output.setnchannels(int(samples.shape[1]))
             output.setsampwidth(2)
             output.setframerate(int(sample_rate))
-            output.writeframes(pcm.tobytes(order='C'))
+            output.writeframes(AudioService._encode_wave_samples(samples))
         if not path.is_file() or path.stat().st_size <= 44:
             raise OSError('decoder produced an empty WAV')
+
+    @staticmethod
+    def _encode_wave_samples(samples: np.ndarray) -> bytes:
+        values = AudioService._sanitise_samples(samples)
+        pcm = np.rint(np.clip(values, -1.0, 1.0) * 32767.0).astype('<i2', copy=False)
+        return pcm.tobytes(order='C')
 
     @staticmethod
     def _touch(path: Path) -> None:
@@ -738,13 +753,7 @@ class AudioService:
             pass
 
     def _prune_playback_cache(self, *, protected: Optional[Path] = None) -> None:
-        entries = []
-        for entry in self.playback_cache_dir.glob('*.wav'):
-            try:
-                stat = entry.stat()
-                entries.append((entry, stat.st_mtime_ns, stat.st_size))
-            except OSError:
-                continue
+        entries = self._playback_entries()
         entries.sort(key=lambda item: item[1])
         total_bytes = sum(item[2] for item in entries)
         total_files = len(entries)
@@ -754,14 +763,60 @@ class AudioService:
                 and total_bytes <= self.playback_cache_max_bytes
             ):
                 break
-            if protected is not None and entry == protected:
+            if entry == protected or entry in self._active_cache:
                 continue
             try:
-                entry.unlink()
+                self._remove_cache(entry)
                 total_files -= 1
                 total_bytes -= size
             except OSError:
                 logger.debug('Unable to prune playback cache file %s', entry, exc_info=True)
+
+    def _playback_entries(self):
+        if self._manage_temporary:
+            from core.database import get_db_manager
+            from core.delivery import initialize
+
+            with get_db_manager().get_cursor() as cur:
+                initialize(cur)
+                paths = [Path(row["path"]) for row in cur.execute("SELECT path FROM render_files WHERE state='playback'")]
+        else:
+            paths = self.playback_cache_dir.glob("*.wav")
+        entries = []
+        for entry in paths:
+            if entry.parent != self.playback_cache_dir or not re.fullmatch(r"[a-f0-9]{20}-[a-f0-9]{64}\.wav", entry.name):
+                continue
+            try:
+                if not entry.is_symlink():
+                    stat = entry.stat()
+                    entries.append((entry, stat.st_mtime_ns, stat.st_size))
+            except FileNotFoundError:
+                self._remove_cache(entry)
+        return entries
+
+    def _remove_cache(self, entry):
+        entry.unlink(missing_ok=True)
+        if self._manage_temporary:
+            from core.database import get_db_manager
+
+            with get_db_manager().get_cursor() as cur:
+                cur.execute("DELETE FROM render_files WHERE path=? AND state='playback'", (str(entry),))
+
+    def cleanup_playback_cache(self, *, execute, paths=None):
+        files = []
+        with self._cache_lock:
+            for entry, _, size in self._playback_entries():
+                active = entry in self._active_cache
+                removed = False
+                if execute and not active and (paths is None or str(entry) in paths):
+                    try:
+                        self._remove_cache(entry)
+                        removed = True
+                    except OSError:
+                        logger.debug("Unable to remove playback cache %s", entry, exc_info=True)
+                files.append({"path": str(entry), "bytes": size, "removed": removed, "eligible": not active,
+                              "reason": "试听使用中" if active else "可再生成的试听缓存"})
+        return files
 
     @staticmethod
     def _safe_error(exc: Exception) -> str:
@@ -779,5 +834,5 @@ def get_audio_service() -> AudioService:
     if _audio_service is None:
         with _audio_service_lock:
             if _audio_service is None:
-                _audio_service = AudioService()
+                _audio_service = AudioService(manage_temporary=True)
     return _audio_service

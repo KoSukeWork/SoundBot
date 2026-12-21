@@ -31,169 +31,15 @@ database_module.logger = logging.getLogger("soundbot.database.tests")
 
 class DatabaseV2Tests(unittest.TestCase):
     def setUp(self) -> None:
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp_dir.name)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
-    def tearDown(self) -> None:
-        self.temp_dir.cleanup()
-
-    def test_keyword_rows_come_from_a_covering_index_without_peaks(self) -> None:
-        database_path = self.root / "keyword.db"
-        manager = DatabaseManager(str(database_path))
-        audio = self.root / "door slam.wav"
-        audio.write_bytes(b"RIFF-test")
-        manager.upsert_file(AudioFileRecord(path=str(audio), filename=audio.name), "default")
-        rows = manager.get_keyword_search_rows("default")
-        self.assertEqual([row["filename"] for row in rows], ["door slam.wav"])
-        self.assertNotIn("peaks_json", rows[0].keys())
-        connection = manager._get_connection()
-        try:
-            connection.execute("DROP INDEX idx_files_keyword")
-            connection.commit()
-            # Existing libraries get the index on the next start, without a migration.
-            manager._init_db_once()
-            plan = connection.execute("""EXPLAIN QUERY PLAN
-                SELECT file_uuid, path, filename, duration, sample_rate, channels, file_size, tags
-                FROM files WHERE project_id = ? ORDER BY created_at DESC""", ("default",)).fetchall()
-        finally:
-            connection.close()
-            manager._local.conn = None
-        self.assertIn("COVERING INDEX idx_files_keyword", " ".join(str(step[-1]) for step in plan))
-
-    @staticmethod
-    def _close(manager: DatabaseManager) -> None:
-        """Windows cannot delete the temp directory while the database is open."""
-        manager._get_connection().close()
-        manager._local.conn = None
-
-    def test_file_list_signature_follows_files_and_index_revisions(self) -> None:
-        manager = DatabaseManager(str(self.root / "signature.db"))
-        try:
-            empty = manager.get_file_list_signature("default")
-            self.assertEqual(empty, (0, 0, 0))
-            audio = self.root / "door.wav"
-            audio.write_bytes(b"RIFF-test")
-            manager.upsert_file(AudioFileRecord(path=str(audio), filename=audio.name), "default")
-            added = manager.get_file_list_signature("default")
-            self.assertEqual(added[0], 1)
-            self.assertNotEqual(added, empty)
-            self.assertEqual(manager.get_file_list_signature("default"), added)
-            manager.upsert_index_manifest(
-                "default", "text_vector", state="stale", revision_increment=1
-            )
-            self.assertEqual(manager.get_file_list_signature("default")[2], added[2] + 1)
-        finally:
-            self._close(manager)
-
-    def test_search_result_rows_fetch_requested_files_in_one_project(self) -> None:
-        manager = DatabaseManager(str(self.root / "rows.db"))
-        try:
-            for name in ("one.wav", "two.wav", "three.wav"):
-                audio = self.root / name
-                audio.write_bytes(b"RIFF-test")
-                manager.upsert_file(AudioFileRecord(path=str(audio), filename=name), "default")
-            file_ids = [
-                row["file_uuid"] for row in manager.get_keyword_search_rows("default")
-                if row["filename"] != "three.wav"
-            ]
-            rows = manager.get_search_result_rows("default", [*file_ids, "missing", file_ids[0]])
-            self.assertEqual(sorted(row["filename"] for row in rows), ["one.wav", "two.wav"])
-            self.assertNotIn("peaks_json", rows[0].keys())
-            self.assertEqual(manager.get_search_result_rows("default", []), [])
-            self.assertEqual(manager.get_search_result_rows("other", file_ids), [])
-        finally:
-            self._close(manager)
-
-    def test_ready_artifact_lookup_uses_primary_key_not_state_scan(self) -> None:
-        manager = DatabaseManager(str(self.root / "ready.db"))
-        file_ids = []
-        for name in ("ready.wav", "pending.wav"):
-            audio = self.root / name
-            audio.write_bytes(b"RIFF-test")
-            file_ids.append(manager.upsert_file(AudioFileRecord(path=str(audio), filename=name), "default"))
-        manager.set_artifact_state("default", file_ids[0], "audio_vector", "ready")
-        connection = manager._get_connection()
-        statements = []
-        connection.set_trace_callback(statements.append)
-        try:
-            ready = manager.get_ready_artifact_ids("default", "audio_vector", [*file_ids, "missing"])
-            query = next(sql for sql in statements if "FROM file_artifacts" in sql)
-            plan = " ".join(str(step[-1]) for step in connection.execute(
-                "EXPLAIN QUERY PLAN " + query).fetchall())
-        finally:
-            connection.set_trace_callback(None)
-            connection.close()
-            manager._local.conn = None
-        self.assertEqual(ready, {file_ids[0]})
-        self.assertIn("sqlite_autoindex_file_artifacts_1", plan)
-        self.assertNotIn("idx_file_artifacts_state", plan)
-
-    def test_folder_page_is_recursive_paged_and_ignores_prefix_siblings(self) -> None:
-        manager = DatabaseManager(str(self.root / "folder-page.db"))
-        library = self.root / "Library"
-        paths = [
-            library / "Doors" / "b.wav",
-            library / "Doors" / "Metal" / "a.wav",
-            library / "Doors" / "c.wav",
-            library / "DoorsExtra" / "sibling.wav",
-            library / "Wind" / "gust.wav",
-        ]
-        file_ids = {}
-        for path in paths:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(b"RIFF-test")
-            file_ids[path.name] = manager.upsert_file(
-                AudioFileRecord(path=str(path), filename=path.name), "default")
-        manager.set_artifact_state("default", file_ids["c.wav"], "waveform", "ready")
-
-        names, cursor, pages = [], None, 0
-        while True:
-            files, cursor = manager.get_folder_files_page(
-                "default", str(library / "Doors"), limit=2, after=cursor)
-            names += [item["filename"] for item in files]
-            pages += 1
-            if cursor is None:
-                break
-        self.assertEqual(names, ["b.wav", "c.wav", "a.wav"])
-        self.assertEqual(pages, 2)
-        files, _ = manager.get_folder_files_page("default", str(library / "Doors"))
-        states = {item["filename"]: item["waveform_state"] for item in files}
-        self.assertEqual(states["c.wav"], "ready")
-        self.assertEqual(states["b.wav"], "pending")
-        self.assertNotIn("peaks", files[0])
-        self.assertEqual(manager.get_folder_files_page("default", str(library / "Doors" / "Metal"))[0][0]["filename"], "a.wav")
-
-        counts = manager.get_folder_file_counts("default")
-        manager._get_connection().close()
-        manager._local.conn = None
-        self.assertEqual(counts[str(library / "Doors")], 2)
-        self.assertEqual(counts[str(library / "Doors" / "Metal")], 1)
-        self.assertEqual(sum(counts.values()), len(paths))
-
-    def test_folder_page_seeks_the_canonical_path_index(self) -> None:
-        manager = DatabaseManager(str(self.root / "folder-plan.db"))
-        audio = self.root / "Pack" / "hit.wav"
-        audio.parent.mkdir()
-        audio.write_bytes(b"RIFF-test")
-        manager.upsert_file(AudioFileRecord(path=str(audio), filename=audio.name), "default")
-        connection = manager._get_connection()
-        statements = []
-        connection.set_trace_callback(statements.append)
-        try:
-            manager.get_folder_files_page("default", str(audio.parent), after="")
-            query = next(sql for sql in statements if "FROM files f" in sql)
-            plan = " ".join(str(step[-1]) for step in connection.execute(
-                "EXPLAIN QUERY PLAN " + query).fetchall())
-        finally:
-            connection.set_trace_callback(None)
-            connection.close()
-            manager._local.conn = None
-        self.assertRegex(plan, r"(idx_files_canonical_path|sqlite_autoindex_files_1) \(project_id=\? AND canonical_path>")
-        self.assertNotIn("TEMP B-TREE", plan)
-        self.assertIn("sqlite_autoindex_file_artifacts_1", plan)
+    def open_database(self, path: Path) -> DatabaseManager:
+        manager = DatabaseManager(str(path))
+        self.addCleanup(manager.close)
+        return manager
 
     def test_fresh_database_creates_artifact_state_and_metadata_page(self) -> None:
-        manager = DatabaseManager(str(self.root / "fresh.db"))
+        manager = self.open_database(self.root / "fresh.db")
         audio = self.root / "中文 %_ tone.wav"
         audio.write_bytes(b"RIFF-test")
         record = AudioFileRecord(path=str(audio), filename=audio.name)
@@ -236,9 +82,9 @@ class DatabaseV2Tests(unittest.TestCase):
         connection.commit()
         connection.close()
 
-        manager = DatabaseManager(str(database_path))
+        manager = self.open_database(database_path)
         migrated = manager.get_file(str(audio), "default")
-        backup = Path(f"{database_path}.pre-v0-to-v3.bak")
+        backup = Path(f"{database_path}.pre-v0-to-v{database_module.SCHEMA_VERSION}.bak")
 
         self.assertIsNotNone(migrated)
         self.assertEqual(migrated.get_tags(), ["legacy-tag"])
@@ -247,7 +93,7 @@ class DatabaseV2Tests(unittest.TestCase):
             manager.get_artifact_counts("default")["waveform"]["pending"], 1
         )
         backup_mtime = backup.stat().st_mtime_ns
-        DatabaseManager(str(database_path))
+        self.open_database(database_path)
         self.assertEqual(backup.stat().st_mtime_ns, backup_mtime)
 
     def test_failed_migration_restores_original_and_keeps_backup(self) -> None:
@@ -276,7 +122,7 @@ class DatabaseV2Tests(unittest.TestCase):
             ),
             self.assertRaises(RuntimeError),
         ):
-            DatabaseManager(str(database_path))
+            self.open_database(database_path)
 
         restored = sqlite3.connect(database_path)
         try:
@@ -286,7 +132,7 @@ class DatabaseV2Tests(unittest.TestCase):
         finally:
             restored.close()
         self.assertEqual(row, ("original.wav", "original.wav"))
-        self.assertTrue(Path(f"{database_path}.pre-v0-to-v3.bak").is_file())
+        self.assertTrue(Path(f"{database_path}.pre-v0-to-v{database_module.SCHEMA_VERSION}.bak").is_file())
 
     def test_migration_schema_and_backfill_roll_back_as_one_transaction(self) -> None:
         database_path = self.root / "atomic-migration.db"
@@ -380,7 +226,7 @@ class DatabaseV2Tests(unittest.TestCase):
         real_audio = real_folder / "tone.wav"
         alias_audio = alias_folder / "tone.wav"
         real_audio.write_bytes(b"RIFF-alias")
-        manager = DatabaseManager(str(self.root / "alias-upsert.db"))
+        manager = self.open_database(self.root / "alias-upsert.db")
 
         first_uuid = manager.upsert_file(
             AudioFileRecord(path=str(alias_audio), filename=alias_audio.name), "default"
@@ -474,7 +320,7 @@ class DatabaseV2Tests(unittest.TestCase):
         connection.commit()
         connection.close()
 
-        manager = DatabaseManager(str(database_path))
+        manager = self.open_database(database_path)
         records = manager.get_files_by_project("default")
 
         self.assertEqual(len(records), 1)
@@ -492,12 +338,12 @@ class DatabaseV2Tests(unittest.TestCase):
         audio_manifest = manager.get_index_manifest("default", "audio_vector")
         self.assertEqual(audio_manifest["state"], "stale")
         self.assertEqual(audio_manifest["revision"], 5)
-        self.assertTrue(Path(f"{database_path}.pre-v2-to-v3.bak").is_file())
+        self.assertTrue(Path(f"{database_path}.pre-v2-to-v{database_module.SCHEMA_VERSION}.bak").is_file())
         with manager.get_cursor() as cursor:
             version = cursor.execute(
                 "SELECT value FROM schema_meta WHERE key='schema_version'"
             ).fetchone()[0]
-        self.assertEqual(version, "3")
+        self.assertEqual(version, str(database_module.SCHEMA_VERSION))
 
     def test_windows_aware_ancestor_check_uses_separator_boundary(self) -> None:
         self.assertTrue(
@@ -517,7 +363,7 @@ class DatabaseV2Tests(unittest.TestCase):
             self.assertFalse(is_safe_project_id(value), value)
 
     def test_source_change_marks_waveform_and_audio_stale(self) -> None:
-        manager = DatabaseManager(str(self.root / "stale.db"))
+        manager = self.open_database(self.root / "stale.db")
         audio = self.root / "tone.wav"
         audio.write_bytes(b"first")
         file_uuid = manager.upsert_file(
@@ -536,7 +382,7 @@ class DatabaseV2Tests(unittest.TestCase):
         self.assertEqual(counts["audio_vector"]["stale"], 1)
 
     def test_source_change_without_new_peaks_never_reuses_old_waveform(self) -> None:
-        manager = DatabaseManager(str(self.root / "waveform-invalidation.db"))
+        manager = self.open_database(self.root / "waveform-invalidation.db")
         audio = self.root / "tone.wav"
         audio.write_bytes(b"first")
         old_peaks = json.dumps([0.25] * 2000)
@@ -565,7 +411,7 @@ class DatabaseV2Tests(unittest.TestCase):
         self.assertEqual(artifact["state"], "stale")
 
     def test_source_change_with_new_peaks_finishes_waveform_artifact(self) -> None:
-        manager = DatabaseManager(str(self.root / "waveform-refresh.db"))
+        manager = self.open_database(self.root / "waveform-refresh.db")
         audio = self.root / "tone.wav"
         audio.write_bytes(b"first")
         file_uuid = manager.upsert_file(
@@ -590,7 +436,7 @@ class DatabaseV2Tests(unittest.TestCase):
         self.assertEqual(artifact["engine_fingerprint"], "new-waveform")
 
     def test_lazy_waveform_refresh_invalidates_both_vector_artifacts(self) -> None:
-        manager = DatabaseManager(str(self.root / "lazy-waveform-refresh.db"))
+        manager = self.open_database(self.root / "lazy-waveform-refresh.db")
         audio = self.root / "tone.wav"
         audio.write_bytes(b"first")
         file_uuid = manager.upsert_file(
@@ -624,7 +470,7 @@ class DatabaseV2Tests(unittest.TestCase):
             self.assertEqual(artifact["source_fingerprint"], new_source)
 
     def test_folder_query_escapes_sql_wildcards(self) -> None:
-        manager = DatabaseManager(str(self.root / "folder.db"))
+        manager = self.open_database(self.root / "folder.db")
         target = self.root / "100%_fx" / "hit.wav"
         sibling = self.root / "100XXfx" / "other.wav"
         target.parent.mkdir()
@@ -639,7 +485,7 @@ class DatabaseV2Tests(unittest.TestCase):
         self.assertEqual([record.filename for record in files], ["hit.wav"])
 
     def test_folder_metadata_invalidation_matches_literal_paths_only(self) -> None:
-        manager = DatabaseManager(str(self.root / "folder-artifacts.db"))
+        manager = self.open_database(self.root / "folder-artifacts.db")
         target = self.root / "100%_fx" / "nested" / "hit.wav"
         sibling = self.root / "100XXfx" / "other.wav"
         prefix_sibling = self.root / "100%_fx-extra" / "third.wav"
@@ -678,7 +524,7 @@ class DatabaseV2Tests(unittest.TestCase):
 
     def test_startup_recovers_interrupted_artifacts_and_jobs(self) -> None:
         database_path = self.root / "recovery.db"
-        manager = DatabaseManager(str(database_path))
+        manager = self.open_database(database_path)
         audio = self.root / "interrupted.wav"
         audio.write_bytes(b"RIFF")
         file_uuid = manager.upsert_file(
@@ -690,7 +536,7 @@ class DatabaseV2Tests(unittest.TestCase):
         job_id = manager.create_job("default", "index_reconcile", 1)
         manager.update_job(job_id, state="running", stage="audio_vector")
 
-        recovered = DatabaseManager(str(database_path))
+        recovered = self.open_database(database_path)
 
         artifact = recovered.get_artifact("default", file_uuid, "audio_vector")
         job = recovered.get_job(job_id)

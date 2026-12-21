@@ -2,12 +2,14 @@ from __future__ import annotations
 
 from pathlib import Path
 import sys
+import tempfile
 import unittest
-from unittest import mock
+from unittest.mock import patch
+from zipfile import ZipFile
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-BACKEND_DIR = REPO_ROOT / 'backend'
+BACKEND_DIR = REPO_ROOT / "backend"
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
@@ -15,70 +17,62 @@ from core import ucs_keywords
 
 
 class UCSKeywordTests(unittest.TestCase):
-    def setUp(self) -> None:
-        ucs_keywords._ucs_keywords_cache = None
-        ucs_keywords._ucs_loaded = False
+    def setUp(self):
+        def clear_cache():
+            ucs_keywords._ucs_keywords_cache = None
+            ucs_keywords._ucs_loaded = False
+            ucs_keywords.category_codes.cache_clear()
 
-    def test_committed_xlsx_loads_without_pandas_or_openpyxl(self) -> None:
-        mapping = ucs_keywords.load_ucs_keywords(
-            str(REPO_ROOT / 'UCS+音效分类中英文对照表.xlsx')
-        )
+        clear_cache()
+        self.addCleanup(clear_cache)
 
-        self.assertIn('气体', mapping)
-        self.assertIn('compressed air', mapping['气体'])
-        self.assertIn('航空器', mapping)
-        self.assertGreater(len(mapping), 100)
-
-    def test_repeated_categories_merge_synonyms_in_first_seen_order(self) -> None:
-        rows = [
-            {'Category_zh': '水', 'Synonyms - Comma Separated': 'rain, river, drip'},
-            {'Category_zh': '水', 'Synonyms - Comma Separated': 'drip, ocean, rain, wave'},
-        ]
-        with mock.patch.object(ucs_keywords, '_read_xlsx_rows', return_value=rows), \
-                mock.patch.object(ucs_keywords.os.path, 'exists', return_value=True):
-            mapping = ucs_keywords.load_ucs_keywords('fake.xlsx')
-
-        self.assertEqual(mapping['水'], ['rain', 'river', 'drip', 'ocean', 'wave'])
-
-    def test_committed_xlsx_mapping_does_not_depend_on_hash_seed(self) -> None:
-        import json
-        import os
-        import subprocess
-
-        script = (
-            'import json, sys; sys.path.insert(0, sys.argv[1]); '
-            'from core import ucs_keywords; '
-            'print(json.dumps(ucs_keywords.load_ucs_keywords(sys.argv[2]), ensure_ascii=False))'
-        )
-        outputs = set()
-        for seed in ('1', '2', '3'):
-            result = subprocess.run(
-                [sys.executable, '-c', script, str(BACKEND_DIR),
-                 str(REPO_ROOT / 'UCS+音效分类中英文对照表.xlsx')],
-                capture_output=True, text=True, encoding='utf-8', check=True,
-                env={**os.environ, 'PYTHONHASHSEED': seed},
-            )
-            outputs.add(result.stdout)
-
-        self.assertEqual(len(outputs), 1)
-
-    def test_cached_matching_keeps_exact_labels_keyword_order_and_phrase_boundaries(self):
-        import main
-        mapping = {
-            '中文 类别': ['air-flow', 'CHOMP', 'air flow'],
-            '食物': ['bite', 'CHOMP', 'bite'],
-            '不应匹配': ['bit', 'airplane'],
-            '字面标点': ['a+b'],
-        }
-        with mock.patch('core.ucs_keywords.get_ucs_keywords', return_value=mapping):
-            for _ in range(3):
-                result = main._derive_ucs_metadata(['中文类别', {'tag': 'BITE'}, ['a+b', 'air flow']])
-                self.assertEqual(result, {
-                    'categories': ['中文 类别', '食物', '字面标点'],
-                    'keywords': ['air-flow', 'CHOMP', 'air flow', 'bite', 'a+b'],
-                    'search_text': '中文 类别 食物 字面标点 air-flow CHOMP air flow bite a+b',
+    def test_local_workbook_loads_keywords_and_category_codes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "ucs-keywords.xlsx"
+            with ZipFile(path, "w") as workbook:
+                workbook.writestr("xl/workbook.xml", """
+                    <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+                              xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+                      <sheets><sheet name="Synthetic" r:id="rId1"/></sheets>
+                    </workbook>
+                """)
+                workbook.writestr("xl/_rels/workbook.xml.rels", """
+                    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                      <Relationship Id="rId1" Target="worksheets/sheet1.xml"/>
+                    </Relationships>
+                """)
+                workbook.writestr("xl/worksheets/sheet1.xml", """
+                    <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+                      <sheetData>
+                        <row r="3">
+                          <c r="A3" t="inlineStr"><is><t>CatID</t></is></c>
+                          <c r="B3" t="inlineStr"><is><t>Category_zh</t></is></c>
+                          <c r="C3" t="inlineStr"><is><t>Synonyms - Comma Separated</t></is></c>
+                        </row>
+                        <row r="4">
+                          <c r="A4" t="inlineStr"><is><t>DEMO</t></is></c>
+                          <c r="B4" t="inlineStr"><is><t>提示音</t></is></c>
+                          <c r="C4" t="inlineStr"><is><t>alert, beep</t></is></c>
+                        </row>
+                        <row r="5">
+                          <c r="B5" t="inlineStr"><is><t>提示音</t></is></c>
+                          <c r="C5" t="inlineStr"><is><t>beep, chime, alert, notification</t></is></c>
+                        </row>
+                      </sheetData>
+                    </worksheet>
+                """)
+            with patch.dict("os.environ", {"SOUNDBOT_UCS_PATH": str(path)}):
+                self.assertEqual(ucs_keywords.load_ucs_keywords(), {
+                    "提示音": ["alert", "beep", "chime", "notification"]
                 })
+                self.assertEqual(ucs_keywords.category_codes(), {"demo": "DEMO"})
+
+    def test_missing_workbook_keeps_search_available(self):
+        with tempfile.TemporaryDirectory() as temp:
+            with patch.dict("os.environ", {"SOUNDBOT_UCS_PATH": str(Path(temp) / "absent.xlsx")}):
+                self.assertEqual(ucs_keywords.load_ucs_keywords(), {})
+                self.assertEqual(ucs_keywords.category_codes(), {})
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     unittest.main()

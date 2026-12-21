@@ -2,8 +2,8 @@
     'use strict';
 
     const namespace = global.SoundBotRenderer = global.SoundBotRenderer || {};
-    let apiBase = 'http://127.0.0.1:43817';
-    let wsBase = 'ws://127.0.0.1:43817';
+    let apiBase = 'http://127.0.0.1:8000';
+    let wsBase = 'ws://127.0.0.1:8000';
 
     function normalizeBase(value, fallback) {
         const resolved = String(value || fallback || '').trim();

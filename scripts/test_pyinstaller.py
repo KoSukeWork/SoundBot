@@ -54,12 +54,10 @@ def check_imports():
     critical_imports = [
         ('fastapi', 'FastAPI'),
         ('uvicorn', 'Uvicorn'),
-        ('chromadb', 'ChromaDB'),
-        ('transformers', 'Transformers'),
-        ('torch', 'PyTorch'),
         ('av', 'PyAV'),
         ('numpy', 'NumPy'),
         ('pydantic', 'Pydantic'),
+        ('websockets', 'WebSockets'),
     ]
     
     all_ok = True
@@ -71,6 +69,16 @@ def check_imports():
             print(f"❌ {name:20s} - 导入失败: {e}")
             all_ok = False
     
+    try:
+        import sqlite3
+        from contextlib import closing
+
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE VIRTUAL TABLE test_fts USING fts5(value)")
+        print("✅ SQLite FTS5 - 可用")
+    except sqlite3.Error as exc:
+        print(f"❌ SQLite FTS5 不可用: {exc}")
+        all_ok = False
     return all_ok
 
 
@@ -157,8 +165,11 @@ def check_file_structure():
         'core/__init__.py',
         'utils/__init__.py',
         'models/__init__.py',
-        'core/embedder.py',
-        'core/indexer.py',
+        'core/catalog.py',
+        'core/editing.py',
+        'core/delivery.py',
+        'core/media_api.py',
+        'core/wwise.py',
         'core/database.py',
         'core/audio_service.py',
         '../tests/build/licenses/THIRD_PARTY_AUDIO_NOTICES.txt',
@@ -176,24 +187,21 @@ def check_file_structure():
     
     return all_ok
 
-def check_multiprocessing_fix():
-    """检查 multiprocessing.freeze_support() 是否已添加"""
+def check_vst_worker_entry():
+    """Verify the plug-in subprocess reaches its own entry point before starting the server."""
     print("\n" + "=" * 60)
-    print("检查 multiprocessing.freeze_support()...")
+    print("检查 VST3 子进程入口...")
     print("=" * 60)
-    
     backend_dir = Path(__file__).parent.parent / "backend"
-    main_py = backend_dir / 'main.py'
-    
-    content = main_py.read_text()
-    
-    if 'multiprocessing.freeze_support()' in content:
-        print("✅ main.py 已包含 multiprocessing.freeze_support()")
-        return True
-    else:
-        print("❌ main.py 缺少 multiprocessing.freeze_support()")
-        print("   这可能导致 Windows 下打包后的多进程问题")
+    try:
+        result = subprocess.run([sys.executable, str(backend_dir / "main.py"), "--vst-worker"],
+                                capture_output=True, timeout=10)
+    except subprocess.TimeoutExpired:
+        print("❌ VST3 子进程入口未及时返回")
         return False
+    valid = result.returncode == 2 and b"BOUND_PORT=" not in result.stdout
+    print("✅ VST3 子进程独立启动" if valid else "❌ VST3 子进程入口无效")
+    return valid
 
 def test_build():
     """测试构建过程"""
@@ -309,7 +317,7 @@ def main():
     results.append(("依赖导入", check_imports()))
     results.append(("PyAV / FFmpeg", check_pyav_runtime()))
     results.append(("文件结构", check_file_structure()))
-    results.append(("multiprocessing 修复", check_multiprocessing_fix()))
+    results.append(("VST3 子进程入口", check_vst_worker_entry()))
     
     if args.build:
         results.append(("PyInstaller 构建", test_build()))

@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 # SoundBot - AI 音效管理器
-# Copyright (C) 2026 Nagisa_Huckrick (胡杨)
+# Copyright (C) 2026 Huckrick and SoundBot contributors
 #
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -42,17 +42,16 @@ import hashlib
 import math
 import re
 import uuid
+import weakref
 from pathlib import Path
 from typing import List, Optional, Dict, Any, Iterable, Tuple
 from contextlib import contextmanager
 from dataclasses import dataclass, asdict
 from datetime import datetime
 
-from core.folder_tree import parent_folder
-
 logger = None  # 延迟初始化
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 9
 ARTIFACT_KINDS = ("waveform", "audio_vector", "text_vector")
 ARTIFACT_STATES = ("pending", "processing", "ready", "failed", "stale")
 SAFE_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -373,6 +372,10 @@ class AudioFileRecord:
         return result
 
 
+class _TrackedConnection(sqlite3.Connection):
+    """Allow weak tracking of connections without retaining finished threads."""
+
+
 class DatabaseManager:
     """SQLite 数据库管理器（线程安全）"""
 
@@ -387,21 +390,34 @@ class DatabaseManager:
         # A thread-local must belong to this manager instance. A class-level
         # local could reuse a connection from a different project/database.
         self._local = threading.local()
+        self._connection_lock = threading.RLock()
+        self._connections = weakref.WeakSet()
+        self._closed = False
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
         _get_logger().info(f"DatabaseManager 初始化完成: {db_path}")
 
     def _get_connection(self) -> sqlite3.Connection:
         """获取线程局部的数据库连接"""
+        with self._connection_lock:
+            if self._closed:
+                raise RuntimeError("Database manager is closed")
+            return self._get_thread_connection()
+
+    def _get_thread_connection(self) -> sqlite3.Connection:
         conn = getattr(self._local, 'conn', None)
         if conn is None:
             try:
                 conn = sqlite3.connect(
                     self.db_path,
                     check_same_thread=False,
-                    timeout=30.0
+                    timeout=30.0,
+                    factory=_TrackedConnection,
                 )
+                self._connections.add(conn)
                 conn.row_factory = sqlite3.Row
+                from core.catalog import configure_connection
+                configure_connection(conn)
                 conn.execute("PRAGMA foreign_keys=ON")
                 conn.execute("PRAGMA journal_mode=DELETE")
                 conn.execute("PRAGMA synchronous=NORMAL")
@@ -411,6 +427,17 @@ class DatabaseManager:
                 self._repair_database()
                 raise
         return conn
+
+    def close(self) -> None:
+        """Release every thread's SQLite handle after request and worker shutdown."""
+        with self._connection_lock:
+            if self._closed:
+                return
+            self._closed = True
+            for connection in list(self._connections):
+                connection.close()
+            self._connections.clear()
+            self._local.conn = None
 
     def _repair_database(self):
         """Run a read-only integrity diagnostic; never delete WAL/SHM files."""
@@ -432,67 +459,12 @@ class DatabaseManager:
         cursor = conn.cursor()
         try:
             yield cursor
-            if not getattr(self._local, 'transaction_depth', 0):
-                conn.commit()
+            conn.commit()
         except Exception:
-            if not getattr(self._local, 'transaction_depth', 0):
-                conn.rollback()
+            conn.rollback()
             raise
         finally:
             cursor.close()
-
-    @contextmanager
-    def transaction(self):
-        """Group synchronous writes only; never hold this context over an await.
-
-        Nested callers use savepoints, so a caught inner failure cannot commit
-        half an operation. The existing journal and durability settings stay intact.
-        """
-        conn = self._get_connection()
-        depth = getattr(self._local, 'transaction_depth', 0)
-        savepoint = f'soundbot_batch_{depth}'
-        # A deferred transaction that reads before it writes must upgrade its
-        # read lock. While another connection holds the write lock, SQLite fails
-        # that upgrade at once instead of waiting out the busy timeout (deadlock
-        # avoidance), so take the write lock up front and let contention wait.
-        began = depth == 0 and not conn.in_transaction
-        if began:
-            conn.execute('BEGIN IMMEDIATE')
-        try:
-            conn.execute(f'SAVEPOINT {savepoint}')
-        except BaseException:
-            if began:
-                conn.rollback()
-            raise
-        self._local.transaction_depth = depth + 1
-        try:
-            yield
-            conn.execute(f'RELEASE {savepoint}')
-            if began:
-                conn.commit()
-        except BaseException:
-            # A failure committing RELEASE must be rolled back too. SQLite can
-            # also auto-abort a transaction on I/O errors, losing savepoints.
-            if conn.in_transaction:
-                try:
-                    conn.execute(f'ROLLBACK TO {savepoint}')
-                    conn.execute(f'RELEASE {savepoint}')
-                    if began:
-                        conn.rollback()
-                except sqlite3.Error:
-                    conn.rollback()
-            raise
-        finally:
-            self._local.transaction_depth = depth
-
-    def update_audio_metadata(self, project_id: str, file_uuid: str, metadata: Any) -> None:
-        """Persist original-stream properties without touching artifact readiness."""
-        with self.get_cursor() as cursor:
-            cursor.execute("""
-                UPDATE files SET duration=?, sample_rate=?, channels=?, updated_at=?
-                WHERE project_id=? AND file_uuid=?
-            """, (metadata.duration, metadata.sample_rate, metadata.channels,
-                  datetime.now().isoformat(), project_id, file_uuid))
 
     def _init_db(self):
         """Initialize safely, restoring the immutable snapshot on failure."""
@@ -541,6 +513,15 @@ class DatabaseManager:
                 # 全新数据库，直接创建所有表
                 cursor.execute("BEGIN IMMEDIATE")
                 _execute_sql_statements(cursor, CREATE_TABLE_SQL)
+                from core.catalog import (migrate, migrate_filename_categories, migrate_folder_exclusions,
+                                          migrate_source_ownership, migrate_tag_folders)
+                migrate(cursor)
+                migrate_source_ownership(cursor)
+                migrate_filename_categories(cursor)
+                migrate_tag_folders(cursor)
+                migrate_folder_exclusions(cursor)
+                from core.automation import migrate as migrate_automation
+                migrate_automation(cursor)
                 integrity = cursor.execute("PRAGMA quick_check").fetchone()
                 if not integrity or integrity[0] != "ok":
                     raise sqlite3.DatabaseError(
@@ -578,6 +559,36 @@ class DatabaseManager:
                         # files table or reset ready artifacts.
                         self._migrate_db_v3(cursor)
                         current_version = 3
+                    if current_version < 4:
+                        from core.catalog import migrate
+                        if not cursor.connection.in_transaction:
+                            cursor.execute("BEGIN IMMEDIATE")
+                        migrate(cursor)
+                    if current_version < 5:
+                        from core.catalog import migrate_source_ownership
+                        if not cursor.connection.in_transaction:
+                            cursor.execute("BEGIN IMMEDIATE")
+                        migrate_source_ownership(cursor)
+                    if current_version < 6:
+                        from core.catalog import migrate_filename_categories
+                        if not cursor.connection.in_transaction:
+                            cursor.execute("BEGIN IMMEDIATE")
+                        migrate_filename_categories(cursor)
+                    if current_version < 7:
+                        from core.catalog import migrate_tag_folders
+                        if not cursor.connection.in_transaction:
+                            cursor.execute("BEGIN IMMEDIATE")
+                        migrate_tag_folders(cursor)
+                    if current_version < 8:
+                        from core.catalog import migrate_folder_exclusions
+                        if not cursor.connection.in_transaction:
+                            cursor.execute("BEGIN IMMEDIATE")
+                        migrate_folder_exclusions(cursor)
+                    if current_version < 9:
+                        from core.automation import migrate as migrate_automation
+                        if not cursor.connection.in_transaction:
+                            cursor.execute("BEGIN IMMEDIATE")
+                        migrate_automation(cursor)
                     schema_version_pending = True
 
             # A process can stop between claiming an artifact/job and recording
@@ -599,14 +610,6 @@ class DatabaseManager:
                     updated_at=?
                 WHERE state IN ('pending', 'running')
             """, (now,))
-            # Keyword search reads these columns for every file. peaks_json
-            # precedes tags in each row, so without a covering index SQLite
-            # walks ~40 KB of waveform overflow per file (a minute at 835k).
-            cursor.execute("""
-                CREATE INDEX IF NOT EXISTS idx_files_keyword ON files(
-                    project_id, created_at, file_uuid, path, filename, duration,
-                    sample_rate, channels, file_size, tags)
-            """)
             if schema_version_pending:
                 # This must be the final write in the schema transaction.  A
                 # failed migration must never advertise the new version.
@@ -1397,90 +1400,30 @@ class DatabaseManager:
             rows = cursor.execute(sql, params).fetchall()
         has_more = len(rows) > limit
         rows = rows[:limit]
-        items = [self._file_page_item(row) for row in rows]
+        items = []
+        for row in rows:
+            try:
+                tags = json.loads(row["tags"] or "[]")
+            except (TypeError, ValueError):
+                tags = []
+            items.append({
+                "id": row["file_uuid"],
+                "path": row["path"],
+                "filename": row["filename"],
+                "duration": row["duration"],
+                "sample_rate": row["sample_rate"],
+                "channels": row["channels"],
+                "file_size": row["file_size"],
+                "format": Path(row["path"]).suffix.lower().lstrip("."),
+                "tags": tags,
+                "source_fingerprint": row["source_fingerprint"],
+                "waveform_version": row["waveform_version"],
+                "waveform_state": row["waveform_state"] or "pending",
+                "audio_index_state": row["audio_index_state"] or "pending",
+                "text_index_state": row["text_index_state"] or "pending",
+            })
         next_cursor = rows[-1]["id"] if has_more and rows else None
         return items, next_cursor
-
-    def get_folder_files_page(
-        self,
-        project_id: str,
-        folder_path: str,
-        limit: int = 200,
-        after: Optional[str] = None,
-    ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
-        """Return a metadata-only page of files under a folder, in path order.
-
-        Subfolders are included. A range on the (project_id, canonical_path)
-        index keeps every page a seek however many files the folder holds; the
-        cursor is the last canonical path returned.
-        """
-        limit = max(1, min(int(limit), 500))
-        folder_key = canonicalize_path(folder_path)
-        if not folder_key:
-            return [], None
-        prefix = folder_key if folder_key.endswith("/") else folder_key + "/"
-        # Canonical keys always use "/", and "0" is the next code point.
-        upper = prefix[:-1] + "0"
-        lower = after if after is not None and after > prefix else None
-        states = ", ".join(
-            f"(SELECT a.state FROM file_artifacts a WHERE a.project_id=f.project_id"
-            f" AND a.file_uuid=f.file_uuid AND a.kind='{kind}') AS {alias}"
-            for kind, alias in (("waveform", "waveform_state"),
-                                ("audio_vector", "audio_index_state"),
-                                ("text_vector", "text_index_state"))
-        )
-        sql = f"""
-            SELECT f.id, f.file_uuid, f.path, f.filename, f.duration,
-                   f.sample_rate, f.channels, f.file_size, f.tags,
-                   f.source_fingerprint, f.waveform_version, f.canonical_path, {states}
-            FROM files f
-            WHERE f.project_id=? AND f.canonical_path >= ? AND f.canonical_path < ?
-        """
-        params: List[Any] = [project_id, prefix, upper]
-        if lower is not None:
-            sql += " AND f.canonical_path > ?"
-            params.append(lower)
-        sql += " ORDER BY f.canonical_path LIMIT ?"
-        params.append(limit + 1)
-        with self.get_cursor() as cursor:
-            rows = cursor.execute(sql, params).fetchall()
-        has_more = len(rows) > limit
-        rows = rows[:limit]
-        items = [self._file_page_item(row) for row in rows]
-        next_cursor = rows[-1]["canonical_path"] if has_more and rows else None
-        return items, next_cursor
-
-    @staticmethod
-    def _file_page_item(row: sqlite3.Row) -> Dict[str, Any]:
-        try:
-            tags = json.loads(row["tags"] or "[]")
-        except (TypeError, ValueError):
-            tags = []
-        return {
-            "id": row["file_uuid"],
-            "path": row["path"],
-            "filename": row["filename"],
-            "duration": row["duration"],
-            "sample_rate": row["sample_rate"],
-            "channels": row["channels"],
-            "file_size": row["file_size"],
-            "format": Path(row["path"]).suffix.lower().lstrip("."),
-            "tags": tags,
-            "source_fingerprint": row["source_fingerprint"],
-            "waveform_version": row["waveform_version"],
-            "waveform_state": row["waveform_state"] or "pending",
-            "audio_index_state": row["audio_index_state"] or "pending",
-            "text_index_state": row["text_index_state"] or "pending",
-        }
-
-    def get_folder_file_counts(self, project_id: str) -> Dict[str, int]:
-        """Count files directly inside each folder, from the covering keyword index."""
-        counts: Dict[str, int] = {}
-        with self.get_cursor() as cursor:
-            for row in cursor.execute("SELECT path FROM files WHERE project_id = ?", (project_id,)):
-                folder = parent_folder(row[0])
-                counts[folder] = counts.get(folder, 0) + 1
-        return counts
 
     def get_file_by_uuid(
         self, file_uuid: str, project_id: Optional[str] = None
@@ -1527,7 +1470,6 @@ class DatabaseManager:
         source_fingerprint: Optional[str] = None,
         waveform_fingerprint: Optional[str] = None,
         waveform_version: int = 1,
-        raise_errors: bool = False,
     ) -> bool:
         """
         更新波形峰值数据
@@ -1630,50 +1572,44 @@ class DatabaseManager:
             return changed
         except Exception as e:
             _get_logger().error(f"更新波形失败 {path}: {e}")
-            if raise_errors:
-                raise
             return False
 
-    def update_tags(
-        self, path: str, tags: List[str], project_id: str = None, *, file_uuid: str = None,
-    ) -> bool:
+    def update_tags(self, path: str, tags: List[str], project_id: str = None) -> bool:
         """
         更新文件标签
 
         Args:
             path: 文件路径
             tags: 标签列表
-            file_uuid: 已定位的文件 ID，优先于路径，避免符号链接变化导致更新其他文件
 
         Returns:
             是否成功
         """
         try:
             tags_json = json.dumps(tags)
-            if file_uuid is not None:
-                match = "file_uuid = ?"
-                params = [file_uuid]
-            else:
-                match = "canonical_path = ?"
-                params = [canonicalize_path(path)]
-            if project_id:
-                match += " AND project_id = ?"
-                params.append(project_id)
+            canonical_path = canonicalize_path(path)
             now = datetime.now().isoformat()
             with self.get_cursor() as cursor:
-                cursor.execute(
-                    f"UPDATE files SET tags = ?, updated_at = ? WHERE {match}",
-                    (tags_json, now, *params),
-                )
+                if project_id:
+                    cursor.execute("""
+                        UPDATE files SET tags = ?, updated_at = ?
+                        WHERE canonical_path = ? AND project_id = ?
+                    """, (tags_json, now, canonical_path, project_id))
+                else:
+                    cursor.execute("""
+                        UPDATE files SET tags = ?, updated_at = ?
+                        WHERE canonical_path = ?
+                    """, (tags_json, now, canonical_path))
                 changed = cursor.rowcount > 0
                 if changed:
-                    cursor.execute(f"""
+                    cursor.execute("""
                         UPDATE file_artifacts SET state='stale', error_code=NULL,
                             error_message=NULL, updated_at=?
                         WHERE kind='text_vector' AND file_uuid IN (
-                            SELECT file_uuid FROM files WHERE {match}
+                            SELECT file_uuid FROM files
+                            WHERE canonical_path=? AND (? IS NULL OR project_id=?)
                         )
-                    """, (now, *params))
+                    """, (now, canonical_path, project_id, project_id))
             return changed
         except Exception as e:
             _get_logger().error(f"更新标签失败 {path}: {e}")
@@ -1912,16 +1848,13 @@ class DatabaseManager:
             batch = selected[offset : offset + 500]
             placeholders = ",".join("?" for _ in batch)
             with self.get_cursor() as cursor:
-                # Unary + keeps SQLite on primary-key lookups. Otherwise it
-                # picks idx_file_artifacts_state and scans every ready row per
-                # batch (0.7 s warm, 11 s cold at 830k rows, versus 5 ms).
                 rows = cursor.execute(
                     f"""
                     SELECT file_uuid FROM file_artifacts
-                    WHERE project_id=? AND file_uuid IN ({placeholders})
-                      AND +kind=? AND +state='ready'
+                    WHERE project_id=? AND kind=? AND state='ready'
+                      AND file_uuid IN ({placeholders})
                     """,
-                    (project_id, *batch, kind),
+                    (project_id, kind, *batch),
                 ).fetchall()
             ready.update(str(row["file_uuid"]) for row in rows)
         return ready
@@ -1956,95 +1889,6 @@ class DatabaseManager:
         params = [project_id, *selected_kinds, *selected_states, max(1, min(limit, 100000))]
         with self.get_cursor() as cursor:
             return [dict(row) for row in cursor.execute(query, params).fetchall()]
-
-    def count_artifacts_for_work(
-        self, project_id: str, kinds: Iterable[str] = ARTIFACT_KINDS,
-        states: Iterable[str] = ("pending", "failed", "stale"),
-    ) -> int:
-        kinds, states = tuple(kinds), tuple(states)
-        if not kinds or not states:
-            return 0
-        with self.get_cursor() as cursor:
-            return int(cursor.execute(f"""
-                SELECT COUNT(*) FROM file_artifacts
-                WHERE project_id=? AND kind IN ({','.join('?' for _ in kinds)})
-                  AND state IN ({','.join('?' for _ in states)})
-            """, (project_id, *kinds, *states)).fetchone()[0])
-
-    def claim_artifact_for_work(self, project_id: str, file_uuid: str, kind: str) -> bool:
-        """Claim only unfinished work, atomically preserving concurrent ready rows."""
-        with self.get_cursor() as cursor:
-            cursor.execute("""
-                UPDATE file_artifacts SET state='processing', updated_at=?
-                WHERE project_id=? AND file_uuid=? AND kind=?
-                  AND state IN ('pending', 'failed', 'stale')
-            """, (datetime.now().isoformat(), project_id, file_uuid, kind))
-            return cursor.rowcount == 1
-
-    def iter_artifacts_for_work(
-        self, project_id: str, kinds: Iterable[str] = ARTIFACT_KINDS,
-        states: Iterable[str] = ("pending", "failed", "stale"),
-        batch_size: int = 500,
-    ):
-        """Visit each file once using indexed ID pages, never loading peaks.
-
-        A failed or deferred artifact is not selected again in the same pass.
-        No SQLite cursor/transaction is held while the caller processes a page.
-        Bound the pass at its starting high-water mark so concurrent additions
-        cannot make a job endless; their import job owns those new records.
-        """
-        kinds, states = tuple(kinds), tuple(states)
-        if not kinds or not states:
-            return
-        batch_size = max(1, min(batch_size, 1000))
-        with self.get_cursor() as cursor:
-            high_water = cursor.execute(
-                "SELECT COALESCE(MAX(id), 0) FROM files WHERE project_id=?",
-                (project_id,),
-            ).fetchone()[0]
-        after_id = 0
-        while after_id < high_water:
-            with self.get_cursor() as cursor:
-                ids = cursor.execute("""
-                    SELECT id FROM files WHERE project_id=? AND id>? AND id<=?
-                    ORDER BY id LIMIT ?
-                """, (project_id, after_id, high_water, batch_size)).fetchall()
-                if not ids:
-                    return
-                last_id = ids[-1]["id"]
-                rows = cursor.execute(f"""
-                    SELECT f.file_uuid, f.path, f.filename, f.duration, f.sample_rate,
-                           f.channels, f.file_size, f.tags, f.source_fingerprint,
-                           a.kind, a.state, a.engine_fingerprint, a.error_code,
-                           a.error_message
-                    FROM files f CROSS JOIN file_artifacts a
-                    ON a.project_id=f.project_id AND a.file_uuid=f.file_uuid
-                    WHERE f.project_id=? AND f.id>? AND f.id<=?
-                      AND a.kind IN ({','.join('?' for _ in kinds)})
-                      AND a.state IN ({','.join('?' for _ in states)})
-                    ORDER BY f.id, a.kind
-                """, (project_id, after_id, last_id, *kinds, *states)).fetchall()
-            after_id = last_id
-            yield from (dict(row) for row in rows)
-
-    def get_index_job(self, project_id: str) -> Optional[Dict[str, Any]]:
-        """Expose the current (or most recent) durable index job to the UI."""
-        with self.get_cursor() as cursor:
-            row = cursor.execute("""
-                SELECT * FROM jobs WHERE project_id=? AND kind LIKE 'index_%'
-                ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,
-                         created_at DESC
-                LIMIT 1
-            """, (project_id,)).fetchone()
-        return dict(row) if row else None
-
-    def get_vector_reconcile_records(self, project_id: str) -> List[Dict[str, Any]]:
-        """Explicit deep repair needs identities, never stored waveform arrays."""
-        with self.get_cursor() as cursor:
-            return [dict(row) for row in cursor.execute("""
-                SELECT file_uuid AS file_id, path AS file_path, source_fingerprint
-                FROM files WHERE project_id=?
-            """, (project_id,)).fetchall()]
 
     def mark_project_artifacts(
         self, project_id: str, kinds: Iterable[str], state: str = "stale"
@@ -2416,7 +2260,7 @@ class DatabaseManager:
         Returns:
             是否成功
         """
-        if project_id == "default" or not is_safe_project_id(project_id):
+        if not is_safe_project_id(project_id):
             return False
         try:
             with self.get_cursor() as cursor:
@@ -2518,49 +2362,6 @@ class DatabaseManager:
                 SELECT * FROM files WHERE project_id = ? ORDER BY created_at DESC
             """, (project_id,))
             return [self._row_to_record(row) for row in cursor.fetchall()]
-
-    def get_keyword_search_rows(self, project_id: str) -> List[sqlite3.Row]:
-        """Keyword-search columns only, never waveform peaks (idx_files_keyword covers it)."""
-        with self.get_cursor() as cursor:
-            return cursor.execute("""
-                SELECT file_uuid, path, filename, duration, sample_rate, channels,
-                       file_size, tags
-                FROM files WHERE project_id = ? ORDER BY created_at DESC
-            """, (project_id,)).fetchall()
-
-    def get_file_list_signature(self, project_id: str) -> Tuple[int, int, int]:
-        """Changes whenever files are added or removed, or tags force a reindex."""
-        with self.get_cursor() as cursor:
-            files = cursor.execute(
-                "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM files WHERE project_id = ?",
-                (project_id,),
-            ).fetchone()
-            revision = cursor.execute(
-                "SELECT COALESCE(SUM(revision), 0) FROM index_manifests WHERE project_id = ?",
-                (project_id,),
-            ).fetchone()
-        return int(files[0]), int(files[1]), int(revision[0])
-
-    def get_search_result_rows(
-        self, project_id: str, file_ids: Iterable[str]
-    ) -> List[sqlite3.Row]:
-        """Result columns for specific files; all stored before the waveform peaks."""
-        selected = tuple(dict.fromkeys(str(value) for value in file_ids if value))
-        rows: List[sqlite3.Row] = []
-        for offset in range(0, len(selected), 500):
-            batch = selected[offset : offset + 500]
-            placeholders = ",".join("?" for _ in batch)
-            with self.get_cursor() as cursor:
-                rows.extend(cursor.execute(
-                    f"""
-                    SELECT file_uuid, path, filename, duration, sample_rate, channels,
-                           file_size
-                    FROM files
-                    WHERE file_uuid IN ({placeholders}) AND project_id = ?
-                    """,
-                    (*batch, project_id),
-                ).fetchall())
-        return rows
 
     def add_file_with_project(self, record: AudioFileRecord, project_id: str = 'default') -> bool:
         """
@@ -2853,7 +2654,10 @@ def get_db_manager(db_path: Optional[str] = None) -> DatabaseManager:
         if db_path is None:
             # 延迟导入避免循环依赖
             import config
-            db_path = str(config.get_db_path() / "soundmind.db")
+            directory = config.get_db_path()
+            current = directory / "soundbot.db"
+            legacy = directory / "soundmind.db"
+            db_path = str(legacy if not current.exists() and legacy.is_file() else current)
         _db_manager = DatabaseManager(db_path)
     return _db_manager
 
@@ -2862,13 +2666,7 @@ def reset_db_manager() -> None:
     """重置数据库管理器（用于关闭或重新初始化）"""
     global _db_manager
     if _db_manager is not None:
-        # 关闭连接
-        if hasattr(_db_manager._local, 'conn') and _db_manager._local.conn:
-            try:
-                _db_manager._local.conn.close()
-            except Exception:
-                pass
-        _db_manager._local.conn = None
+        _db_manager.close()
     _db_manager = None
 
 

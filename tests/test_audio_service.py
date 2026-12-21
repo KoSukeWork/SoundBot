@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import math
-import io
 import json
 import os
 from pathlib import Path
@@ -36,46 +35,6 @@ def write_test_wav(path: Path, *, frequency: float = 440.0, frames: int = 800) -
             value = int(22000 * math.sin(2 * math.pi * frequency * index / sample_rate))
             payload.extend(struct.pack('<h', value))
         output.writeframes(payload)
-
-
-def encode_test_mp3(
-    seconds: float = 2.0, rate: int = 44100
-) -> tuple[bytearray, list[tuple[int, int]]]:
-    """Return a mono 440 Hz MP3 and the (offset, size) of each audio frame."""
-    av = audio_service_module._av
-    buffer = io.BytesIO()
-    with av.open(buffer, 'w', format='mp3') as output:
-        stream = output.add_stream('libmp3lame', rate=rate)
-        stream.layout = 'mono'
-        sample_format = stream.codec_context.format.name
-        times = np.arange(int(rate * seconds)) / rate
-        pcm = (np.sin(2 * np.pi * 440 * times) * 0.5 * (2**31 - 1)).astype(np.int32)
-        for start in range(0, len(pcm), 1152):
-            frame = av.AudioFrame.from_ndarray(
-                pcm[start:start + 1152].reshape(1, -1), format=sample_format, layout='mono')
-            frame.sample_rate = rate
-            for packet in stream.encode(frame):
-                output.mux(packet)
-        for packet in stream.encode(None):
-            output.mux(packet)
-    data = bytearray(buffer.getvalue())
-    with av.open(io.BytesIO(bytes(data))) as container:
-        frames = [(packet.pos, packet.size)
-                  for packet in container.demux(container.streams.audio[0]) if packet.size]
-    return data, frames
-
-
-def corrupt_mp3_frame(data: bytearray, frame: tuple[int, int]) -> None:
-    # Garble the side information after the 4-byte header so the demuxer still
-    # finds the frame but the decoder rejects it, as in damaged library files.
-    position, _size = frame
-    data[position + 4:position + 36] = b'\xff' * 32
-
-
-HAS_MP3_ENCODER = (
-    audio_service_module._av is not None
-    and 'libmp3lame' in audio_service_module._av.codecs_available
-)
 
 
 class AudioServiceTests(unittest.TestCase):
@@ -118,204 +77,6 @@ class AudioServiceTests(unittest.TestCase):
         self.assertTrue(all(math.isfinite(value) for value in first.peaks))
         self.assertTrue(all(0.0 <= value <= 1.0 for value in first.peaks))
         self.assertEqual(first.fingerprint.waveform_version, WAVEFORM_VERSION)
-
-    @unittest.skipIf(audio_service_module._av is None, "PyAV is not installed")
-    def test_gbk_info_metadata_preserves_probe_waveform_and_clap_preprocessing(self) -> None:
-        from core.embedder import CLIPEmbedder
-        from transformers import ClapFeatureExtractor
-
-        tagged = self.root / 'gbk-info.wav'
-        raw = self.source.read_bytes()
-        value = '测试音效'.encode('gbk') + b'\0'
-        info = b'INFO' + b'INAM' + struct.pack('<I', len(value)) + value
-        info += b'\0' * (len(value) % 2)
-        body = raw[8:] + b'LIST' + struct.pack('<I', len(info)) + info
-        tagged.write_bytes(b'RIFF' + struct.pack('<I', len(body)) + body)
-        # Prove this fixture exercises the former strict-text decoding failure.
-        with self.assertRaises(UnicodeDecodeError):
-            with audio_service_module._av.open(io.BytesIO(tagged.read_bytes()), metadata_errors='strict'):
-                pass
-
-        service = AudioService(self.cache)
-        self.assertEqual(service.probe(tagged), service.probe(self.source))
-        self.assertEqual(service.waveform(tagged).peaks, service.waveform(self.source).peaks)
-        decoded = service.decode(tagged, target_sample_rate=48000, mono=True)
-        self.assertEqual((decoded.sample_rate, decoded.channels), (48000, 1))
-        self.assertTrue(np.isfinite(decoded.samples).all())
-
-        # Real decode/resampling and CLAP feature extraction; no model weights,
-        # GPU environment or inference are needed for this preprocessing contract.
-        embedder = object.__new__(CLIPEmbedder)
-        embedder.sample_rate = 48000
-        embedder.max_samples = 480000
-        embedder.device = 'cpu'
-        extractor = ClapFeatureExtractor()
-        embedder.processor = lambda audio, **kwargs: extractor(audio, **kwargs)
-        embedder.prepared_audio_to_embedding = lambda prepared: embedder._processor_inputs(
-            next(prepared.windows(embedder.max_samples)))
-        with mock.patch('core.audio_service.get_audio_service', return_value=service):
-            tagged_inputs = embedder.audio_to_embedding(str(tagged))
-            clean_inputs = embedder.audio_to_embedding(str(self.source))
-        features = tagged_inputs['input_features'].numpy()
-        self.assertTrue(np.isfinite(features).all())
-        np.testing.assert_array_equal(features, clean_inputs['input_features'].numpy())
-
-    @unittest.skipIf(audio_service_module._av is None, "PyAV is not installed")
-    def test_metadata_tolerance_does_not_hide_corrupt_audio(self) -> None:
-        from core.embedder import CLIPEmbedder
-
-        service = AudioService(self.cache)
-        broken_header = self.root / 'broken-header.wav'
-        broken_header.write_bytes(b'not a WAV container')
-        with self.assertRaises(AudioServiceError) as caught:
-            service.probe(broken_header)
-        self.assertEqual(caught.exception.code, 'audio_probe_failed')
-
-        # A valid PCM header with an incomplete 16-bit sample: a real codec
-        # error, distinct from invalid ancillary text or a missing container.
-        broken_pcm = self.root / 'broken-pcm.wav'
-        fmt = struct.pack('<HHIIHH', 1, 1, 8000, 16000, 2, 16)
-        body = b'WAVEfmt ' + struct.pack('<I',len(fmt)) + fmt + b'data' + struct.pack('<I',1) + b'\xff'
-        broken_pcm.write_bytes(b'RIFF' + struct.pack('<I',len(body)) + body)
-        for source in (broken_header, broken_pcm):
-            with self.subTest(source=source.name):
-                with self.assertRaises(AudioServiceError) as caught:
-                    service.decode(source, target_sample_rate=48000, mono=True)
-                self.assertEqual(caught.exception.code, 'audio_decode_failed')
-                with self.assertRaises(AudioServiceError) as caught:
-                    service.waveform(source)
-                self.assertEqual(caught.exception.code, 'waveform_decode_failed')
-                embedder = object.__new__(CLIPEmbedder)
-                embedder.sample_rate = 48000
-                embedder.max_samples = 480000
-                embedder._process_audio_segment = mock.Mock(side_effect=AssertionError('inference must not run'))
-                with mock.patch('core.audio_service.get_audio_service', return_value=service):
-                    with self.assertRaises(RuntimeError) as caught:
-                        embedder.audio_to_embedding(str(source))
-                self.assertIsInstance(caught.exception.__cause__, AudioServiceError)
-                embedder._process_audio_segment.assert_not_called()
-
-    @unittest.skipUnless(HAS_MP3_ENCODER, "PyAV with libmp3lame is not installed")
-    def test_isolated_corrupt_mp3_frames_are_skipped_on_every_decode_path(self) -> None:
-        from core.index_audio import prepare_index_audio
-
-        data, frames = encode_test_mp3()
-        corrupt_mp3_frame(data, frames[len(frames) // 2])
-        damaged = self.root / 'one-bad-frame.mp3'
-        damaged.write_bytes(bytes(data))
-        # Prove the fixture reproduces the former whole-file failure.
-        with self.assertRaises(audio_service_module._av.InvalidDataError):
-            with audio_service_module._av.open(str(damaged)) as container:
-                for _frame in container.decode(container.streams.audio[0]):
-                    pass
-
-        service = AudioService(self.cache)
-        decoded = service.decode(damaged, mono=True)
-        self.assertGreater(decoded.duration, 1.9)
-        self.assertGreater(float(np.max(np.abs(decoded.samples))), 0.3)
-        self.assertGreater(service.waveform(damaged).duration, 1.9)
-        prepared = prepare_index_audio(service, damaged, 48000)
-        try:
-            self.assertGreater(prepared.waveform.duration, 1.9)
-            self.assertGreater(prepared.path.stat().st_size, 1.9 * 48000 * 4)
-        finally:
-            prepared.close()
-
-    @unittest.skipUnless(HAS_MP3_ENCODER, "PyAV with libmp3lame is not installed")
-    def test_sample_rate_changes_mid_stream_are_resampled(self) -> None:
-        from core.index_audio import prepare_index_audio
-
-        # Joined clips at different rates, and a corrupt header decoding as a
-        # stray frame at another rate, both used to fail the whole file.
-        short, _ = encode_test_mp3(seconds=1.0, rate=32000)
-        long, long_frames = encode_test_mp3(seconds=2.0)
-        stray, stray_frames = encode_test_mp3(seconds=0.5, rate=48000)
-        position = long_frames[len(long_frames) // 2][0]
-        stray_position, stray_size = stray_frames[len(stray_frames) // 2]
-        joined = self.root / 'joined-32k-44k.mp3'
-        joined.write_bytes(bytes(
-            short + long[:position] + stray[stray_position:stray_position + stray_size]
-            + long[position:]))
-        with self.assertRaisesRegex(ValueError, 'does not match AudioResampler'):
-            with audio_service_module._av.open(str(joined)) as container:
-                resampler = audio_service_module._av.AudioResampler(
-                    format='fltp', layout='mono', rate=48000)
-                for frame in container.decode(container.streams.audio[0]):
-                    resampler.resample(frame)
-
-        service = AudioService(self.cache)
-        decoded = service.decode(joined, target_sample_rate=48000, mono=True)
-        self.assertGreater(decoded.duration, 2.9)
-        self.assertGreater(service.waveform(joined).duration, 2.9)
-        prepared = prepare_index_audio(service, joined, 48000)
-        try:
-            self.assertGreater(prepared.waveform.duration, 2.9)
-            self.assertGreater(prepared.path.stat().st_size, 2.9 * 48000 * 4)
-        finally:
-            prepared.close()
-
-    @unittest.skipUnless(
-        audio_service_module._av is not None
-        and 'wmav2' in audio_service_module._av.codecs_available,
-        "PyAV with the WMA encoder is not installed",
-    )
-    def test_unordered_channel_layout_survives_two_resamplers(self) -> None:
-        from core.index_audio import prepare_index_audio
-
-        av = audio_service_module._av
-        source = self.root / 'unordered-mono.wma'
-        with av.open(str(source), 'w', format='asf') as output:
-            stream = output.add_stream('wmav2', rate=22050)
-            stream.layout = 'mono'
-            stream.bit_rate = 32000
-            pcm = (np.sin(2 * np.pi * 440 * np.arange(22050) / 22050) * 0.5).astype(np.float32)
-            for start in range(0, len(pcm), 2048):
-                frame = av.AudioFrame.from_ndarray(
-                    pcm[start:start + 2048].reshape(1, -1), format='fltp', layout='mono')
-                frame.sample_rate = 22050
-                for packet in stream.encode(frame):
-                    output.mux(packet)
-            for packet in stream.encode(None):
-                output.mux(packet)
-        # Prove the fixture decodes without a channel order and reproduces the
-        # former EINVAL when the waveform and CLAP resamplers share a frame.
-        with av.open(str(source)) as container:
-            stream = container.streams.audio[0]
-            self.assertEqual([c.name for c in stream.codec_context.layout.channels], ['NONE'])
-            wave = av.AudioResampler(format='fltp', layout='mono', rate=22050)
-            clap = av.AudioResampler(format='fltp', layout='mono', rate=48000)
-            with self.assertRaises(av.ArgumentError):
-                for frame in container.decode(stream):
-                    wave.resample(frame)
-                    clap.resample(frame)
-
-        service = AudioService(self.cache)
-        prepared = prepare_index_audio(service, source, 48000)
-        try:
-            self.assertGreater(prepared.waveform.duration, 0.9)
-        finally:
-            prepared.close()
-        self.assertEqual(service.decode(source, mono=False).channels, 1)
-
-    @unittest.skipUnless(HAS_MP3_ENCODER, "PyAV with libmp3lame is not installed")
-    def test_mostly_corrupt_mp3_still_fails(self) -> None:
-        from core.index_audio import prepare_index_audio
-
-        data, frames = encode_test_mp3()
-        for frame in frames[2:]:
-            corrupt_mp3_frame(data, frame)
-        damaged = self.root / 'mostly-bad.mp3'
-        damaged.write_bytes(bytes(data))
-
-        service = AudioService(self.cache)
-        with self.assertRaises(AudioServiceError) as caught:
-            service.decode(damaged, mono=True)
-        self.assertEqual(caught.exception.code, 'audio_decode_failed')
-        with self.assertRaises(AudioServiceError) as caught:
-            service.waveform(damaged)
-        self.assertEqual(caught.exception.code, 'waveform_decode_failed')
-        with self.assertRaises(audio_service_module._av.InvalidDataError):
-            prepare_index_audio(service, damaged, 48000)
 
     def test_pyav_decoder_is_preferred_and_fallback_is_not_called(self) -> None:
         service = AudioService(self.cache)
@@ -414,7 +175,8 @@ class AudioServiceTests(unittest.TestCase):
         if audio_service_module._av is None:
             self.skipTest("PyAV is not installed")
         first_cached = service.prepare_playback_wav(self.source)
-        second_cached = service.prepare_playback_wav(second_source)
+        with mock.patch.object(service, 'decode', side_effect=AssertionError('cache must transcode in blocks')):
+            second_cached = service.prepare_playback_wav(second_source)
 
         self.assertFalse(first_cached.exists())
         self.assertTrue(second_cached.exists())

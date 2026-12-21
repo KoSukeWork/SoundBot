@@ -1,27 +1,318 @@
 # Changelog / 更新日志
 
-All notable changes to SoundBot are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/). / 本文件记录 SoundBot 的重要变更，格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
+Release history for SoundBot. Download current Windows and macOS installers from the latest stable release. / SoundBot 版本记录。当前 Windows 和 macOS 安装包以最新稳定版发行页为准。 [最新稳定版 / Latest stable release](https://github.com/Huckrick/SoundBot/releases/latest)
 
 ## [Unreleased] / 未发布
 
-### Changed / 变更
-
-- Search ranking now weighs keywords 0.6 and semantics 0.4 (65% audio, 35% text metadata), matches whole words instead of substrings, and also reads folder names and normalizes similarity against the library; `threshold` is therefore on a new scale. / 搜索排序改为关键词 0.6、语义 0.4（音频占 65%、文本元数据占 35%），按整词而不是子串匹配，同时读取文件夹名，并按整个库对相似度做归一化；因此 `threshold` 的含义随之改变。
-- Keyword search now uses a word index kept in memory instead of re-reading and scanning every file for each query. / 关键词搜索改用常驻内存的词索引，不再为每次查询重新读取并扫描全部文件。
-- AI chat treats the model's keywords as alternative wordings: a file only has to match one. / AI 对话把模型给出的关键词当作几种说法，文件命中其中一种即可。
-
 ### Added / 新增
 
-- `scripts/build_gpu.py` builds a Windows installer for GPU machines that keeps the model and CUDA libraries in an external folder, so it stays under the installer size limit and upgrades leave them alone. / 新增 `scripts/build_gpu.py`，用于构建 Windows GPU 版安装包。模型和 CUDA 库放在外部目录，安装包不会超过体积上限，升级时也不会动它们。
-- Each sound list row has a button that shows its source file in the file manager. / 列表每行新增按钮，可在文件管理器中打开源文件所在位置。
+- The optional Windows CUDA worker indexes the Rust catalog with resumable CLAP audio and text vectors. The desktop can switch to hybrid search and run the fork's Streamable HTTP MCP tools against the same library. / Windows CUDA 版在同一个 Rust 音效库中保留可续跑的 CLAP 音频和文本索引，支持混合检索及 fork 的 Streamable HTTP MCP 工具。
 
 ### Fixed / 修复
 
-- Waveform selections now continue outside the waveform and export the clip that matches the selection, not an earlier one; export and drag failures are reported. / 波形选区现在可在移出波形时继续选择，导出的是与选区对应的片段，不会再拿到之前的片段；导出或拖拽失败时会提示。
-- Sound list rows can be dragged into external applications. / 列表条目现在可以拖入外部应用。
-- A backend that fails immediately at startup now shows its error on the startup window, which used to stay on "starting" forever. / 后端启动时立即失败，现在会在启动窗口显示错误；以前启动窗口会一直停在“正在启动”。
+- On first launch, the native backend now migrates a fork catalog named `soundmind.db`, including catalogs stored in a custom data directory. It creates `soundbot.db` from a verified SQLite snapshot and retains the original catalog and its vector data. / 原生后端首次启动时可迁移 fork 的 `soundmind.db` 目录库，包括自定义数据目录中的旧库。新版从经过校验的 SQLite 快照创建 `soundbot.db`，原目录库和向量数据继续保留。
+
+## [2.1.0] - 2026-12-16
+
+### Added / 新增
+
+- Add infinite lookahead virtual scrolling for the sound library with proactive waveform/artwork preloading and delayed off-screen row unloading, backed by a bounded SQLite read pool, covering-index cursor seeks across all sort modes, `PRAGMA data_version` facet/folder caching, parallel batch waveform decoding, and SHA-256 deduplicated cover-art caching. / 为音效库新增无限预加载虚拟滚动与移出窗口延迟卸载，底层配套有界 SQLite 读连接池、全排序覆盖索引游标翻页、`PRAGMA data_version` 缓存、并行批量波形解码与基于 SHA-256 内容哈希的封面去重缓存。
+- Add true mono/stereo HiDPI vector waveform rendering, per-channel loudness & VU meters, a dedicated non-overlapping `L`/`R`/`M` channel axis gutter, and an on-demand high-resolution bipolar `[min, max]` zoomed waveform endpoint supporting crisp inspection up to 6400% zoom. / 新增真单声道/立体声高清矢量波形、分声道响度与电平表、独立不重叠的 `L`/`R`/`M` 声道轴槽，以及按可见时间窗毫秒级读取的局部高清双极性 `[min, max]` 波形接口，支持高达 6400% 的无马赛克缩放。
+- Expand the universal STDIO MCP engine to 11 autonomous tools (`browse_library`, `organize_library`, `show_in_soundbot` zero-click auto-staging, direct safe `export_audio`, folder scope sync) and transform the right-hand AI panel into a unified MCP & API Hub with live green/gray presence status and universal client config templates for Claude, Cursor, Codex, and Antigravity while enforcing strictly read-only original audio files. / 将通用 STDIO MCP 引擎扩展至 11 项自主工具（含目录浏览、非破坏性标签/分组整理、零点击实时主界面展示、自由安全导出与检索目录范围同步），并将右侧 AI 面板升级为统一 MCP 与 API 交互中心，支持绿/灰实时连接状态指示与通用客户端一键配置，同时严守原始音频文件只读铁律。
+- Add Wwise WAAPI **Add Audio** (`ak.wwise.core.audio.import`) to import new Sound SFX directly into target containers or Work Units, default the streamlined **Workbench** to Wwise alongside AudioMesh AAPI v1, and add full-depth left-rail folder name search (`/catalog/folders?q=...`). / 为工作台新增 Wwise WAAPI「新增音频」功能（通过 `ak.wwise.core.audio.import` 直接导入新 Sound SFX 至目标容器或工作单元），将精简后的「工作台」默认宿主设为 Wwise（同时完整支持 AudioMesh AAPI v1），并在左侧文件夹视图新增支持全层级子目录的文件夹名称搜索框。
+- Auto-detect the operating system language at startup across Electron main, splash, and renderer windows, falling back to English (`en`) for unrecognized or unadapted system languages while preserving explicit user preferences. / 新增启动时自动跟随系统语言识别（覆盖 Electron 主进程、启动页与渲染界面），对未识别或未适配的系统语言默认回退英文（`en`），同时保留用户手动设置的语言偏好。
+
+### Fixed / 修复
+
+- Fix waveform drag-range selection failures caused by premature `lostpointercapture` rollbacks, native text-selection hijacking, and top/bottom strip dead zones by moving drag tracking to `window` `AbortController` listeners across the full `.wave-gesture` area. / 修复因 `lostpointercapture` 误回滚、原生文本选中劫持与上下操作条盲区导致的波形框选失效问题，改由覆盖整个 `.wave-gesture` 区域的 `window` `AbortController` 事件稳定跟踪并提交选区。
+- Fix zoomed waveform mosaic artifacts in both the main waveform editor and multi-track Workbench clips (repainting DAW clip canvases at Retina resolution on zoom), fix odd-sized trailing RIFF chunk padding in native WAV parsing, add a native WAV header probe fast-path, release offscreen GPU canvas textures and reuse `OfflineAudioContext` instances to eliminate memory leaks, and fix MCP `libraries` listing and UTF-8 `output_directories[].name` serialization. / 修复主波形编辑器与工作台多轨剪辑放大后变马赛克的问题（时间线缩放时按 Retina 分辨率高清重绘剪辑画布），修复原生 WAV 解析对奇数尾块 RIFF 填充字节的兼容问题并新增 WAV 原生头探针快速路径，修复离屏 GPU 画布与 `OfflineAudioContext` 内存泄露，并修复 MCP `libraries` 列表为空与 `output_directories[].name` 非 UTF-8 序列化问题。
+
+## [2.0.2] - 2026-12-14
+
+### Changed / 变更
+
+- Align SoundBot's AudioMesh AAPI v1 client with **AudioMesh Studio v0.4.1**: discover local sessions under `com.astresonic.audiomesh.studio/aapi` (override via `AUDIOMESH_AAPI_REGISTRY`), send `X-AudioMesh-Filename` for WAV uploads, and switch internal middleware host and delivery identifiers from legacy `audivren` to `audiomesh` while seamlessly migrating saved `localStorage` host preferences. / 将 SoundBot 的 AudioMesh AAPI v1 客户端全面对齐 **AudioMesh Studio v0.4.1**：从 `com.astresonic.audiomesh.studio/aapi`（支持 `AUDIOMESH_AAPI_REGISTRY` 覆盖）发现本机 Studio 会话、上传 WAV 时发送 `X-AudioMesh-Filename` 请求头，并将内部中间件宿主与交付标识从遗留 `audivren` 统一为 `audiomesh`（自动迁移既有 `localStorage` 宿主偏好）。
+
+### Fixed / 修复
+
+- Update Windows automation security checks to tolerate elevated `TokenOwner` SIDs when validating local credentials, and fix the AudioMesh repository link in `docs/credits.md`. / 修复 Windows 提权运行时自动化凭据校验遇到 `TokenOwner` SID 的兼容性问题，并修正 `docs/credits.md` 中的 AudioMesh 仓库链接。
+
+## [2.0.1] - 2026-12-13
+
+### Added / 新增
+
+- Add a standalone Rust backend for the Electron desktop. Tokio and Hyper serve catalog, audio, middleware, and automation requests. SQLite and FTS5 maintain local libraries and indexes. / 新增独立 Rust 后端，以 Tokio、Hyper 提供目录、音频、中间件和自动化服务，使用 SQLite 与 FTS5 管理本机资料库和索引。
+- Move audio processing to pinned FFmpeg 8.1.4 dynamic libraries and Rust, with an isolated VST3 worker. / 音频处理迁移至固定版本 FFmpeg 8.1.4 动态库与 Rust，VST3 采用独立工作进程。
+- Streamline AudioMesh AAPI delivery with WorkUnit `＋` new-asset drafts, bankless delivery, automatic source-hash refresh, and Studio undo. / 优化 AudioMesh AAPI 交付流程：支持工作单元 `＋` 新建草稿、无 SoundBank 耦合交付、源哈希自动刷新与 Studio 撤销。
+- Redesign the monochrome dark and light desktop interface in a unified Liquid Glass visual hierarchy with refined scrollbars, controls, and top-bar library count sync. / 以统一的黑白灰液态玻璃层次重塑深浅双主题界面，优化滚动条、控件圆角与顶栏音效库数量同步。
+
+### Fixed / 修复
+
+- Migrate the stable profile in place with verified SQLite backups for schemas v0–v8. Bundle the checksum-verified official SQLite 3.55.0 x64 DLL on Windows, resolving the native access violation previously triggered when opening databases with CPython's SQLite DLL. / 正式版沿用原资料库，迁移 v0–v8 时先校验备份；Windows 打包经核验的官方 SQLite 3.55.0 x64 DLL，修复 Rust 使用 Python 附带 SQLite DLL 打开与升级旧库时的访问冲突。
+- Package only ABI-major FFmpeg 8.1.4 DLLs on Windows and normalize verbatim `\\?\` paths before `LoadLibraryExW` with `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR`, fixing Windows native FFmpeg/SQLite/VST3 loading. / Windows 仅打包 FFmpeg 8.1.4 ABI 主版本 DLL，并在调用 `LoadLibraryExW`（带 `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR`）前剥离 `\\?\` 扩展前缀，修复 Windows 原生库加载失败。
+
+## [2.0.0] - 2026-12-12
+
+### Added / 新增
+
+- Add a scoped local REST API and bundled STDIO MCP bridge: filter by local keywords and metadata, pass short native audio to the connected model for listening verification, then render and export WAV audio. / 新增按音效库和导出目录授权的本机 REST API 与 STDIO MCP：先本机关键词及元数据初筛，再向接入模型提供短音频听辨核对，最后渲染并导出 WAV。
+- Add Automation & MCP settings in all six UI languages, revocable client credentials, bounded audio queues and budgets, task cancellation, cache recovery and explicit in-app review actions. / 六种界面语言均新增自动化设置，支持撤销凭据、音频队列与预算限制、任务取消、缓存恢复及主动查看结果。
+- After listening-based selection, export the whole sound or chosen region as a new WAV for a DAW, local application or the connected client's file-upload workflow. / 根据听辨确定素材及区间后，将完整音效或选定片段导出为新 WAV，交给 DAW、本机应用或接入客户端的文件上传流程使用。
+
+[Setup, API and limits / 接入、接口与限制](https://github.com/Huckrick/SoundBot/blob/v2.0.0/docs/automation.md)
+
+### Packaging and migration / 打包与迁移
+
+- Bundle the pinned official MCP Python SDK and current-user credential ACL support on Windows; clients launch the installed backend without a separate Python or model installation. / 打包固定版本的官方 MCP Python SDK 和 Windows 当前用户凭据访问控制，客户端直接启动安装包后端，无需另装 Python 或模型。
+- Back up SQLite before the transactional schema v9 migration. Preserve existing library UUIDs, source paths, tags, folder exclusions and keyword indexes. / 数据库升级到架构 v9 前先备份，以事务迁移，并保留既有素材 UUID、来源路径、标签、目录排除项和关键词索引。
+- Release SQLite handles opened by all backend threads at shutdown, including automation workers, so Windows can release the database file cleanly. / 后端退出时释放各线程（含自动化工作线程）的 SQLite 连接，避免 Windows 数据库文件持续被占用。
+- Retry temporary failures when downloading the original MiSans archives; keep the pinned font and license verification required. / 下载 MiSans 官方字体时重试临时网络故障，继续强制校验字体与许可原文。
+
+## [1.1.1] - 2026-12-06
+
+### Fixed / 修复
+
+- Leave the destination SoundBank unselected when a new Audivren delivery has one or more available banks. / 向已有 SoundBank 的 Audivren 工程交付新素材时，需手动选择目标 Bank，即使工程只有一个 Bank。
+- In Audivren Studio v0.2.1, delivery to a project without SoundBanks leaves the new Event available for later assignment. / 在 Audivren Studio v0.2.1 中，向尚无 SoundBank 的工程交付后，可稍后将新 Event 加入 Bank。
+
+## [1.1.0] - 2026-12-05
+
+### Added / 新增
+
+- Choose Audivren in the Middleware Workspace to connect automatically to Audivren Studio v0.2.0 running under the same desktop account. See permissions and revoke access in Studio’s Automation & AAPI settings. / 在中间件工作台选择 Audivren，即可自动连接同一系统账户下运行的 Audivren Studio v0.2.0。在 Studio 的「自动化与 AAPI」中查看权限或撤销授权。
+- Select an Audivren Asset to load its original audio and waveform into the timeline. Audition it, edit its clips and effects, and deliver a replacement that keeps the Asset ID and references. / 选择已有 Audivren 素材，将原音频和波形载入时间线。试听并编辑剪辑和效果，然后交付替换音频，保留素材 ID 和引用。
+- Choose Add asset under a WorkUnit, then deliver your mix with a SoundBank selection. Studio creates an Asset, a Sound, and a playable Event as a single undoable edit. / 在工作单元下选择「新增素材」，选定 SoundBank 并交付混音。Studio 在一次可撤销的编辑中创建素材、Sound 和可播放的 Event。
+
+### Packaging / 打包
+
+- Update the build-only tar and cross-spawn pins to address dependency advisories before producing installers. / 更新仅用于构建的 tar 和 cross-spawn 锁定版本，处理打包依赖安全公告。
+
+### Verification / 验证
+
+- The packaged macOS app loaded an original Studio WAV, drew its waveform, played non-silent audio, and rendered an edited replacement. Studio Undo restored the original source. / macOS 打包版实测加载 Studio 原始 WAV、绘制波形、试听有声信号并渲染替换音频。Studio 撤销可恢复原音频。
+
+## [1.0.17] - 2026-11-29
+
+### Fixed / 修复
+
+- Keep database access for library browsing, search, waveform caches, and library management off the API event loop, so an active database writer does not stall unrelated requests. / 将音效库浏览、检索、波形缓存及库管理的数据库操作移出 API 主事件循环，避免数据库写入占用时其他请求一起停住。
+- Prevent scrolling during search debounce from sending a cursor for the previous query. Ignore stale search responses and skip redundant searches for whitespace-only changes. / 输入新关键词等待检索时，滚动列表不会复用上一组结果的分页位置。过期结果不会覆盖当前检索，仅增减首尾空格时不重复查询。
+
+### Changed / 变更
+
+- Warm local keyword expansion at startup and bound its query cache to 512 entries. Starting a query clears the preceding folder, tag, group, or favorites selection. Choosing a sidebar filter after typing narrows the results. / 启动后预热本地关键词扩展，查询缓存最多保留 512 项。开始输入搜索词时清除先前的文件夹、标签、分组或收藏条件，输入后再选择侧栏条件可缩小结果范围。
+
+### Verification / 验证
+
+- Add a real SQLite writer-lock regression covering search, folders, facets, sources, jobs, index status, library lists, statistics, and waveform reads. Extend installed-app checks with debounce scrolling and deliberately delayed stale search responses. / 增加真实 SQLite 写锁竞争测试，覆盖检索、目录、分类、来源、任务、索引状态、库列表、统计及波形读取。安装态测试补充防抖期间滚动与故意延迟的过期检索响应。
+
+## [1.0.16] - 2026-11-18
+
+### Fixed / 修复
+
+- Run keyword searches after IME composition ends or when Enter is pressed. Built-in aliases let queries such as 脚步声, 腳步聲 and 足音 find English-named audio offline. / 中文等输入法确认后自动检索，按回车可立即搜索。脚步声、腳步聲、足音等内置关键词可离线匹配英文命名的素材。
+- Show assistant search results in the central catalog with the full result count and cursor pagination. Keyword fallback works without a model or API key. / 助手检索统一走中间列表，显示总数并支持翻页。关键词回退可在无模型、无 API 密钥的环境下使用。
+
+### Changed / 变更
+
+- The VST panel meters the processed audition signal before monitor volume, with Momentary, Integrated, LRA and True Peak. Readings remain for 60 seconds after playback stops. Red peak warnings clear on click or after the signal recovers. / VST 栏在监听音量控制前测量效果处理后的试听信号，显示瞬时响度、综合响度、LRA 和真峰值。停止后保留 60 秒读数，峰值超限标红，可点击清除或等信号恢复后自动消退。
+- Keep source Integrated, LRA and True Peak visible in the sound library's VST panel. Mono playback retains its channel count when switching between original and processed audition. / 音效库 VST 栏常显原文件综合响度、LRA 和真峰值。单声道素材切换原音和处理后试听时保持正确的计量声道数。
+
+### Packaging / 打包
+
+- Pin the build tools to a dependency tree that removes the affected picomatch package and uses patched glob and minimatch versions. The release audit remains required. / 锁定打包工具依赖，移除受影响的 picomatch，并使用已修复的 glob 和 minimatch 版本。发布仍需通过依赖审计。
+
+## [1.0.15] - 2026-11-18
+
+### Release status / 发行状态
+
+- The tag was retained for traceability. The packaging dependency audit stopped the build before any installers were published. The search and loudness changes reached the stable release in v1.0.16. / 保留标签供追溯。打包依赖审计拦截了构建，未发布安装包。检索和响度改动随 v1.0.16 交付。
+
+## [1.0.14] - 2026-11-16
+
+### Added / 新增
+
+- Group third-party effects by developer or effect type. Skip declared instruments and generators, and keep plug-ins with missing type metadata under a collapsed section. / 第三方效果器可按厂商或效果类型分组。自动跳过声明为乐器或发生器的插件，缺少类型声明的插件集中在折叠区。
+
+### Fixed / 修复
+
+- Route audition through the VST3 instance that owns the open editor. Closing its window saves the effect state and lets the current audition finish on the same processor. / 试听直接经过打开小窗的 VST3 实例。关闭窗口时保存效果状态，正在播放的试听继续使用同一实例。
+- Skip unused VST3 parameter range probing during load. Preserve the source channel layout in library audition and keep short rendered transients distinct from effect tails. / 加载时跳过用不到的 VST3 参数范围探测。音效库试听保持原素材声道布局，效果波形保留短瞬态和独立的尾音细节。
+- On macOS, recreate the ValhallaFreqEcho VST3 processor after the host's reset probe and use a fixed 48 kHz processing rate. Audition and delivery retain their requested output rate. / macOS 上的 ValhallaFreqEcho VST3 在宿主重置探测后使用新实例，并固定在 48 kHz 处理。试听和交付仍按各自请求的采样率输出。
+- Fix macOS loading for VST3 plug-ins that require the legacy executable-memory exception, including Dehumaniser Simple Monsters. A separately signed VST3 worker holds that exception. / 修复 Dehumaniser Simple Monsters 等需要旧版可执行内存机制的 VST3 在 macOS 上加载失败的问题。该签名例外仅授予独立的 VST3 工作进程。
+
+### Host verification / 宿主验证
+
+- On Apple Silicon, the packaged app opened the Dehumaniser Simple Monsters 1.3.0 editor and auditioned mono and stereo audio. The ValhallaFreqEcho check covered 44.1 and 48 kHz audition, saving settings and exporting a 24-bit WAV with the effect tail. / 在 Apple Silicon 打包版实测 Dehumaniser Simple Monsters 1.3.0 小窗和单声道、立体声试听。ValhallaFreqEcho 实测覆盖 44.1 和 48 kHz 试听、参数保存及带效果尾音的 24-bit WAV 导出。
+
+## [1.0.13] - 2026-11-16
+
+### Changed / 变更
+
+- **Remove folder** hides the selected tree entry if another registered source covers it. For an exclusive folder, confirmation removes its catalog entries. Both actions leave the original audio files on disk. / 「移除文件夹」遇到共同来源时只隐藏点击的目录条目；无共同来源时，确认后解除导入。两种情况都保留磁盘原音频。
+- **Settings → Library management** groups source checks, relocation, and restoration of hidden entries. It can refresh metadata from library audio and rebuild the current library's keyword index. Operations show progress in the bottom-right task tray. / 「设置 → 音效库管理」集中提供来源检查、重定位、恢复隐藏条目、刷新素材元数据和重建当前库的关键词索引。操作进度显示在右下角。
+
+## [1.0.12] - 2026-11-16
+
+### Changed / 变更
+
+- Remember the clip export folder across restarts. At startup, keep the saved path or choose another folder. A disconnected drive leaves the saved preference available for later use. / 重启后记住剪辑存储目录，并提供「继续使用」和「更改目录」。外接盘暂时离线时保留原路径。
+- Show a progress dialog from confirmation through catalog refresh when removing a library or folder. / 移除音效库或文件夹时，从确认到列表刷新完成全程显示处理状态。
+
+### Fixed / 修复
+
+- Parent scans skip excluded folders even when a scan was already probing audio or the folder contains newly added files. Explicitly importing the folder restores access. Original files stay on disk. / 父目录重扫会跳过已排除的文件夹，包括后台正在探测的文件和后来新增的文件。手动重新导入可恢复该目录，磁盘上的原音频会保留。
+
+### Upgrade / 升级
+
+- The library uses database schema v8 to store directory exclusions. SoundBot creates a local database backup before migration. / 音效库升级到数据库架构 v8 以保存目录排除规则，升级前自动备份本机数据库。
+
+## [1.0.11] - 2026-11-16
+
+### Fixed / 修复
+
+- Prepare whole sounds and selections during the same held drag and hand the rendered WAV to the operating system when ready. Releasing early or returning to SoundBot cancels the handoff. / 在同一次拖动中准备整段或选区，就绪后交给系统。提前松手或拖回 SoundBot 会取消交付。
+- Distinguish removing a source registration from removing a folder's contents from the library. Removing a nested folder also clears registrations within it. Original audio files stay on disk. / 分开「撤销来源目录的导入」和「从音效库移除文件夹」。移除子目录时也清理其中的来源登记，磁盘原音频保留。
+
+### Documentation / 文档
+
+- Document library management, Wwise writeback and recovery, and VST3 routing. FMOD Studio and CRI Atom Craft are experimental WAV export paths awaiting tests in the actual hosts. / 补充音效库、Wwise 写回与恢复、VST3 效果链说明。FMOD Studio 和 CRI Atom Craft 属于实验性 WAV 交付，等待真实宿主测试。
+
+## [1.0.10] - 2026-11-16
+
+### Added / 新增
+
+- Open the folder context menu to remove cataloged sounds from subfolders and folders made up of individually imported files. Existing audio files stay on disk. / 子目录和由单独导入素材组成的目录均可通过右键菜单从当前音效库移除，原音频保留在磁盘。
+- Fix WAV delivery on Windows by syncing the rendered file through a writable handle. The waveform editor also offers a native drag control for whole sounds and selections. / 使用可写句柄同步成品文件，修复 Windows 的 WAV 交付。波形编辑器增加整段和选区的原生拖出入口。
+- Point the repository's main download link to the latest stable release. / 将仓库首页的下载入口指向最新稳定发行。
+
+## [1.0.9] - 2026-11-15
+
+### Added / 新增
+
+- Browse filename categories such as footsteps, doors, and weather in Tags and the middleware library. Classification runs locally on existing and newly imported sounds and preserves manual tags and UCS metadata. / 在标签页和工作台音效库按文件名筛选脚步、门、天气等类别。现有和新导入的素材均在本机分类，保留手动标签与 UCS 元数据。
+- Reorder, sort, and collapse tag sections. Create folders for custom tags and move tags between folders. Deleting a folder returns its tags to the main tag list. / 标签页支持调整分类顺序、分类内排序及折叠。可新建标签夹和移动标签，删除标签夹后标签回到主列表。
+
+### Fixed / 修复
+
+- Drag whole sounds and edited selections directly into the timeline. DAWs receive a prepared WAV from the chosen media directory. Returning an outgoing drag to SoundBot cancels it. / 整段音效或裁剪选区可直接拖入时间线。拖到 DAW 时从所选媒体目录交付已准备的 WAV。拖出后放回 SoundBot 会取消当次拖放。
+- Keep the library filters synchronized across views. The middleware library uses one toolbar with filters on the left, search in the center, and expand and collapse controls on the right. Use the mouse wheel to browse the sound cards horizontally. / 主库和工作台音效库同步筛选。工作台底部工具栏保持一行，筛选靠左、搜索居中、展开和收起按钮靠右。可用鼠标滚轮左右浏览素材卡片。
+- Reuse in-flight waveform decoding and bound thumbnail work to the visible area. / 合并正在进行的同源波形解码，缩略图任务限定在可见区域附近。
+- Decode fallback playback in blocks to keep memory usage bounded for long sounds. / 需要转码试听时分块解码，控制长音频的内存占用。
+
+### Upgrade / 升级
+
+- The library upgrades to database schema v7 and saves a pre-upgrade snapshot. Keep this snapshot if you need to open the library in an earlier release. / 音效库会升级到数据库架构 v7，并在升级前保存快照。若要使用旧版 SoundBot 打开音效库，请保留并恢复该快照。
+
+## [1.0.8] - 2026-11-14
+
+### Fixed / 修复
+
+- Remove an imported source folder from its context menu. Original files, individually imported sounds, and sounds still linked to another source stay in place. / 已导入的来源文件夹可通过右键菜单移除。磁盘原文件、单独导入的素材和仍关联其他来源的素材会保留。
+- Keep library creation and file and folder import available after removing the last library. Starting an import from the empty state prompts for a new library name. / 移除最后一个音效库后，仍可新建库并导入文件或文件夹。空库状态下导入时可直接命名新库。
+- Read playable WAV files with legacy metadata encodings during import, waveform generation, and preview. Failed imports can be retried from the task history. / 兼容带旧编码元数据的可播放 WAV，修复入库、波形和试听读取，已有失败项可从任务记录重试。
+- Back up the local SQLite database before upgrading it to preserve the relationship between source folders and individual imports. / 升级前备份本地 SQLite 数据库，迁移后继续区分来源文件夹和单独导入的素材。
+
+## [1.0.7] - 2026-11-13
+
+### Fixed / 修复
+
+- Load a selected VST3 and open its editor in one worker on macOS and Windows. Show loading progress until the editor is ready. / macOS 与 Windows 使用同一个工作进程完成 VST3 加载和首次打开编辑器，并显示加载提示。
+- Place Windows plug-in editors beside the main window with a draggable title bar, minimize and close controls, and resizing where the native editor allows it. / Windows 插件编辑器在主窗口附近打开，可拖动标题栏、最小化和关闭，原生编辑器支持时可调整尺寸。
+- Preserve audible reverb and VST3 tails in audition and WAV delivery. The library and middleware workspace show the waveform from rendered playback. / 试听与 WAV 交付保留混响及 VST3 可听尾音，音效库和中间件工作台显示实际渲染的播放波形。
+
+## [1.0.6] - 2026-11-13
+
+### Changed / 变更
+
+- Updated the SoundBot mark across the application, installers, README, and native drag indicator. / 更新 SoundBot 标识，同步应用、安装包、README 与原生拖拽图标。
+
+### Fixed / 修复
+
+- Start isolated VST3 workers without a Windows console. Keep native editor windows attached to SoundBot and render audio while the editor is open. / Windows 的 VST3 进程在后台启动。原生插件小窗随 SoundBot 主窗口管理，打开时可继续试听。
+- Reserve Space for playback and text entry. / 空格键用于播放和暂停，文本输入区照常输入空格。
+
+## [1.0.5] - 2026-11-13
+
+### Changed / 变更
+
+- Use one library audition effects chain across assets and render it into selection exports. / 音效库跨素材共用试听效果链，并将效果渲染到选区导出文件。
+- Keep independent middleware track effects and reset them after successful delivery. / 中间件各轨独立保存效果设置，交付成功后复位。
+- Show SoundBot confirmations inside the app and apply the app theme to native VST3 window chrome. / SoundBot 确认提示使用应用内弹窗，VST3 原生窗口外框随应用主题显示。
+
+### Fixed / 修复
+
+- Adapt mono audio for stereo-only VST3 effects and continue audition with a warning when a plug-in cannot process audio. Delivery stops on a plug-in failure. / 为仅支持立体声的 VST3 适配单声道素材。插件处理失败时提示并继续试听，交付遇到该错误则停止。
+- Pass native editor state updates to audition while playback continues. / 播放时同步 VST3 原生编辑器的状态更新。
+- Allow native source playback from SoundBot's local audio service. / 允许播放器从 SoundBot 本地音频服务直接试听源文件。
+
+## [1.0.4] - 2026-11-13
+
+### Changed / 变更
+
+- Browse and search the full Wwise project tree with viewport-based rendering. / Wwise 工程树支持完整浏览和搜索，界面只渲染可见行。
+- Edit fades directly on clips, set individual crossfade shapes, and draw stereo pan automation on the waveform. / 在剪辑块上直接调整淡化，为单个交叉区设置曲线，在波形上编辑立体声声像。
+- Open native VST3 editors, retain their state for audition and delivery, and reorder, bypass, or remove effects in the rack. / 打开 VST3 原生界面，保留插件状态用于试听和交付，并在效果链排序、旁通或移除。
+
+### Fixed / 修复
+
+- Reuse compact waveform previews when browsing and refreshing library results. / 浏览和刷新音效库时复用轻量波形预览。
+- Report non-finite VST3 output as a render error. / VST3 返回非有限采样时报告渲染错误。
+
+## [1.0.3] - 2026-11-13
+
+### Changed / 变更
+
+- Zoom the library waveform with the mouse wheel and drag a thumbnail to deliver the whole sound. Keep rendered thumbnails in a bounded cache as the list scrolls. / 波形支持滚轮缩放，从列表缩略波形拖出整条素材。列表滚动时复用有限数量的已渲染缩略图。
+- Show Wwise object colors and type icons along the source hierarchy. Keep the browser's branch state and add indentation guides. / 在 Wwise 音频源层级中显示对象颜色和类型图标，保留展开状态并加入层级辅助线。
+- Add five fade and crossfade shapes, editable stereo clip pan automation, and a dedicated clip editing bar below the timeline. / 新增五种淡化和交叉淡化曲线、可编辑的立体声剪辑声像曲线，以及时间线下方的剪辑编辑栏。
+- Discover installed VST3 plug-ins in the standard folders. SoundBot asks for confirmation when loading a selected plug-in. / 自动发现标准安装目录中的 VST3 插件，选定后确认加载。
+
+- Embedded the original MiSans, MiSans TC, and MiSans Latin variable fonts for all six interface languages. Expanded Settings → About with authorship, font licensing, component references, and community thanks. The installer includes the full credits and Xiaomi’s font agreement. / 六种界面语言均使用内嵌的原版 MiSans、MiSans TC 或 MiSans Latin 可变字体。设置 → 关于补全作者、字体许可、组件引用和社区致谢，安装包随附完整致谢及小米字体协议原文。
+
+## [1.0.2] - 2026-11-12
+
+### Added / 新增
+
+- Added timeline zoom, draggable playhead, clip edge trimming, cross-track clip movement, and automatic crossfades where adjacent clips overlap on one track. Preview and delivery use the same mix. / 时间线支持缩放、拖动播放头、剪辑边缘裁剪、跨轨移动以及同轨相邻剪辑重叠时自动交叉淡化，试听与交付使用同一混音。
+- Drag a full sound from the library list into the middleware timeline or use its DAW drag handle to deliver the full WAV. / 可从音效库列表拖动整条素材到中间件时间线，或用该行的 DAW 拖拽手柄交付整条 WAV。
+
+### Fixed / 修复
+
+- Allow removing any library, including the default or last library, while keeping the original audio files. Active imports show progress in the lower-right corner, and finished jobs remain available in Job history. / 可移除任意音效库，包括默认库和最后一个库，原始音频文件保留。右下角显示进行中的导入进度，已结束的任务可在任务记录中查看。
+- Keep EQ bypassed by default and show live signal and loudness during source playback as well as processed previews. / 均衡器默认旁通，原文件试听和效果试听均显示实时信号与响度。
+- Preserve expanded middleware tree branches during refreshes and show Wwise sound colors when WAAPI provides them. / 刷新时保留中间件素材树的展开状态，并显示 WAAPI 提供的 Wwise 音效颜色。
+
+## [1.0.1] - 2026-11-12
+
+### Security / 安全
+
+- Updated the networking dependencies and packaging toolchain to address reported advisories. The tag build checks both dependency locks. / 更新网络依赖和打包工具以修复已报告的告警，标签构建会检查两套依赖锁。
+- Restricted the desktop scan WebSocket to the same per-launch credential as other local data routes, and denied browser permission requests from the desktop UI. / 扫描 WebSocket 与其他本地数据接口共用每次启动的访问凭据，桌面界面拒绝浏览器权限申请。
+- Moved access to the system credential store to explicit assistant actions and removed the full disk access shortcut. / 只有主动使用助手时才访问系统安全存储，移除全磁盘访问入口。
+
+### Changed / 变更
+
+- Configured the Windows installer for the current user and removed unused macOS runtime entitlements. The app asks before loading a selected VST3 plug-in and identifies that action as local code execution. / Windows 安装器按当前用户配置，精简 macOS 运行时权限。加载所选 VST3 前说明插件会执行本机代码并请用户确认。
+- Included project, runtime, and codec license notices in the installers and expanded bilingual download, support, privacy, and release verification guidance. / 安装包附带项目、运行时和编解码器许可证说明，补齐双语下载、支持、隐私和发行验收指南。
+
+## [1.0.0] - 2026-11-12
+
+### Added / 新增
+
+- Added a source-based sound library with incremental indexing, favorites, groups, and offline playback. / 新增基于素材来源的音效库，支持增量索引、收藏、分组与离线试听。
+- Added waveform selection, DAW drag-out, and a multitrack middleware workspace with host-specific delivery. / 新增波形选区、拖出到 DAW 和支持不同宿主交付方式的多轨工作台。
+- Added a parametric EQ, reverb, live loudness, and file metadata inspection. / 新增参数均衡器、混响、实时响度和文件元数据查看。
+- Added six interface languages and a capsule drag icon. / 新增六种界面语言及胶囊拖拽图标。
+
+### Changed / 变更
+
+- Updated the desktop runtime and separated installer validation from release publication. / 更新桌面运行时，安装包验收和正式发布分开进行。
+- Made external keyword workbooks optional and local. / 分类关键词表由用户自行在本地配置。
 
 ## [0.2.1-beta.3] - 2026-08-14 (Prerelease / 预发布)
+
+This historical prerelease is available as a source tag. The public release listing carries current installers. / 此历史预发布保留源码标签，当前安装包请从官方稳定版下载。 [最新稳定版 / Latest stable release](https://github.com/Huckrick/SoundBot/releases/latest)
 
 ### Added / 新增
 
@@ -33,7 +324,6 @@ All notable changes to SoundBot are documented here. The format follows [Keep a 
 
 - Windows and macOS v0.2.1-beta.3 installers embed the single configured CLAP model revision, its per-file SHA-256 manifest, and full Apache-2.0 source/license notice. Ordinary users no longer download `models.zip`; that exact-version archive remains a repair/build/development asset, and an explicit `SOUNDBOT_MODELS_PATH` is authoritative without silent fallback. / Windows 与 macOS v0.2.1-beta.3 安装包会内置唯一配置中固定 revision 的 CLAP 模型、逐文件 SHA-256 manifest 与完整 Apache-2.0 来源/许可说明。普通用户无需另行下载 `models.zip`；该精确版本压缩包仅作为修复、构建与开发资源，显式 `SOUNDBOT_MODELS_PATH` 为权威配置且不会静默回退。
 - Release packaging now regenerates and verifies the pinned model before Electron packaging, repeats model identity, notice, and every manifest hash check inside the final application, loads the packaged macOS model offline, rejects any of the five release assets at or above 2 GiB, and performs a real silent NSIS installation under a path containing spaces and Chinese characters. / 发布打包现在会在 Electron 打包前重新生成并校验固定模型，在最终应用内再次核对模型身份、许可说明与 manifest 中每个文件哈希，以离线模式加载 macOS 应用内模型，拒绝五个 Release 资产中任何达到或超过 2 GiB 的文件，并在包含空格与中文的路径执行真实 NSIS 静默安装。
-- Expanded the mirrored Chinese and English acknowledgments to distinguish AI development collaborators—including OpenAI Codex, Kimi, and Anthropic Claude—from the verified runtime, indexing, audio, UI, and release technology stack. / 扩充中英文镜像致谢，明确区分 OpenAI Codex、Kimi、Anthropic Claude 等 AI 开发协作工具与经仓库核实的运行时、索引、音频、界面及发布技术栈。
 - Replaced the incomplete custom license summary with the official GNU GPLv3 text, aligned package metadata to `GPL-3.0-or-later`, and tightened the bilingual project presentation without changing the established README layout. / 使用 GNU GPLv3 官方全文替换不完整的自定义许可证摘要，将软件包元数据统一为 `GPL-3.0-or-later`，并在保持既有 README 排版的前提下完善双语项目介绍。
 - Documented SoundBot as a public source and release mirror that does not accept external issues, pull requests, discussions, projects, support requests, private reports, code, or data submissions; removed the public support email from repository and release guidance. / 明确 SoundBot 是不接收外部 Issue、Pull Request、Discussion、Project、支持请求、私密报告、代码或数据提交的公开源码与发布镜像，并从仓库及发布说明中移除公开支持邮箱。
 
@@ -154,8 +444,32 @@ All notable changes to SoundBot are documented here. The format follows [Keep a 
 - The Windows release gate starts the frozen backend with a clean `PATH` and no system FFmpeg, then requires the complete format matrix, exact waveforms, CLAP, Chroma, hybrid search, `win-unpacked`, and NSIS installer integrity checks to pass before publishing. / Windows 发布门禁会在干净 `PATH`、无系统 FFmpeg 下启动冻结后端，并要求全格式矩阵、精确波形、CLAP、Chroma、混合搜索、`win-unpacked` 与 NSIS 安装包完整性检查全部通过后才允许发布。
 - CI builds Windows x64 and macOS arm64 only on native runners and blocks release creation if any functional smoke test, model check, metadata check, package check, or installer check fails. / CI 仅在原生 runner 构建 Windows x64 与 macOS arm64，并在任一功能冒烟、模型、元数据、应用包或安装包检查失败时阻止创建 Release。
 
-[Unreleased]: https://github.com/Huckrick/SoundBot/compare/v0.2.1-beta.3...HEAD
-[0.2.1-beta.3]: https://github.com/Huckrick/SoundBot/compare/v0.2.1-beta.2...v0.2.1-beta.3
-[0.2.1-beta.2]: https://github.com/Huckrick/SoundBot/compare/v0.2.1-beta.1...v0.2.1-beta.2
-[0.2.1-beta.1]: https://github.com/Huckrick/SoundBot/compare/v0.2.0...v0.2.1-beta.1
-[0.2.0]: https://github.com/Huckrick/SoundBot/compare/v0.1.4...v0.2.0
+[Unreleased]: https://github.com/Huckrick/SoundBot/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/Huckrick/SoundBot/compare/v2.0.2...v2.1.0
+[2.0.2]: https://github.com/Huckrick/SoundBot/compare/v2.0.1...v2.0.2
+[2.0.1]: https://github.com/Huckrick/SoundBot/compare/v2.0.0...v2.0.1
+[2.0.0]: https://github.com/Huckrick/SoundBot/compare/v1.1.1...v2.0.0
+[1.1.1]: https://github.com/Huckrick/SoundBot/compare/v1.1.0...v1.1.1
+[1.1.0]: https://github.com/Huckrick/SoundBot/compare/v1.0.17...v1.1.0
+[1.0.17]: https://github.com/Huckrick/SoundBot/compare/v1.0.16...v1.0.17
+[1.0.16]: https://github.com/Huckrick/SoundBot/compare/v1.0.15...v1.0.16
+[1.0.15]: https://github.com/Huckrick/SoundBot/compare/v1.0.14...v1.0.15
+[1.0.14]: https://github.com/Huckrick/SoundBot/compare/v1.0.13...v1.0.14
+[1.0.13]: https://github.com/Huckrick/SoundBot/compare/v1.0.12...v1.0.13
+[1.0.12]: https://github.com/Huckrick/SoundBot/compare/v1.0.11...v1.0.12
+[1.0.11]: https://github.com/Huckrick/SoundBot/compare/v1.0.10...v1.0.11
+[1.0.10]: https://github.com/Huckrick/SoundBot/compare/v1.0.9...v1.0.10
+[1.0.9]: https://github.com/Huckrick/SoundBot/compare/v1.0.8...v1.0.9
+[1.0.8]: https://github.com/Huckrick/SoundBot/compare/v1.0.7...v1.0.8
+[1.0.7]: https://github.com/Huckrick/SoundBot/compare/v1.0.6...v1.0.7
+[1.0.6]: https://github.com/Huckrick/SoundBot/compare/v1.0.5...v1.0.6
+[1.0.5]: https://github.com/Huckrick/SoundBot/compare/v1.0.4...v1.0.5
+[1.0.4]: https://github.com/Huckrick/SoundBot/compare/v1.0.3...v1.0.4
+[1.0.3]: https://github.com/Huckrick/SoundBot/compare/v1.0.2...v1.0.3
+[1.0.2]: https://github.com/Huckrick/SoundBot/compare/v1.0.1...v1.0.2
+[1.0.1]: https://github.com/Huckrick/SoundBot/compare/v1.0.0...v1.0.1
+[1.0.0]: https://github.com/Huckrick/SoundBot/compare/v0.2.1-beta.3...v1.0.0
+[0.2.1-beta.3]: ../../compare/v0.2.1-beta.2...v0.2.1-beta.3
+[0.2.1-beta.2]: ../../compare/v0.2.1-beta.1...v0.2.1-beta.2
+[0.2.1-beta.1]: ../../compare/v0.2.0...v0.2.1-beta.1
+[0.2.0]: ../../compare/v0.1.4...v0.2.0

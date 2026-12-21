@@ -3,7 +3,7 @@ SoundBot audio runtime third-party notices
 
 PyAV
 -----
-Project: https://pyav.org/ and https://github.com/PyAV-Org/PyAV
+Source (18.0.0): https://github.com/PyAV-Org/PyAV/tree/v18.0.0
 License: BSD-3-Clause
 
 The complete PyAV license shipped by the installed wheel is collected from
@@ -12,14 +12,57 @@ for the exact PyAV release is available from the project URL above.
 
 FFmpeg libraries bundled by the PyAV wheel
 ------------------------------------------
-Project and source: https://ffmpeg.org/
+Source (8.1.2): https://github.com/FFmpeg/FFmpeg/tree/n8.1.2
+Wheel build recipes: https://github.com/PyAV-Org/pyav-ffmpeg/tree/8.1.2-1
 License information: https://ffmpeg.org/legal.html
 
 PyAV binary wheels include FFmpeg shared libraries.  FFmpeg is generally
 available under LGPL-2.1-or-later, but optional build flags can change the
 applicable terms.  SoundBot release CI verifies and publishes only the
-libraries supplied by the pinned PyAV wheel; redistributors must inspect the
-wheel's exact build configuration and comply with its applicable license.
+libraries supplied by the pinned PyAV wheel. The macOS arm64 build reports
+LGPL version 3 or later. The recipe also builds auxiliary codec libraries;
+their notices and corresponding source are assessed separately per platform.
 
 This notice is informational and does not replace the license texts shipped
 with PyAV or FFmpeg.
+
+Mutagen and Pillow
+-----------------
+Mutagen reads embedded audio tags and artwork (GPL-2.0-or-later).
+Project and source: https://github.com/quodlibet/mutagen
+
+Pillow decodes embedded artwork and prepares bounded display images (MIT-CMU).
+Project and source: https://github.com/python-pillow/Pillow
+
+The frozen bundle includes the distribution metadata and license notices
+for the pinned versions of both packages.
+
+Pedalboard
+----------
+Source (0.9.22): https://github.com/spotify/pedalboard/tree/v0.9.22
+The frozen wheel includes its GPLv3 license and the upstream NOTICE describing
+the components built into the host. Plug-ins selected by the user are governed
+by their own terms.
+
+libebur128 filter coefficient calculation
+----------------------------------------
+The live loudness meter adapts the sample-rate coefficient calculation from
+libebur128. Source: https://github.com/jiixyj/libebur128
+
+Copyright (c) 2011 Jan Kokemüller
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.

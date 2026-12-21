@@ -1,117 +1,93 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""Build a Windows installer for GPU machines, with no model or CUDA libraries.
-
-Together those are about 4.6 GB, more than an NSIS installer can hold, and they
-rarely change. They stay in a runtime folder that the app finds through two
-environment variables, so upgrading the app does not touch them:
-
-    SOUNDBOT_MODELS_PATH = <runtime>\\models
-    SOUNDBOT_CUDA_DIR    = <runtime>\\cuda
-
-Run it with the Python from scripts/setup-gpu.ps1, plus the build tools:
-
-    uv pip install --python .venv-gpu313/Scripts/python.exe -r backend/requirements-build.txt
-    .venv-gpu313/Scripts/python.exe scripts/build_gpu.py --runtime-dir <runtime>
-"""
+"""Build the optional Windows CUDA worker and SoundBot installer."""
+from __future__ import annotations
 
 import argparse
+from hashlib import file_digest
 import os
-import shutil
-import sys
 from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+import build
 
-import build as release_build  # noqa: E402
-
-BACKEND_BUNDLE = release_build.DIST_DIR / "backend" / "soundbot-backend"
-BUILDER_CONFIG = Path("scripts") / "electron-builder-gpu.js"
-INSTALLER_LIMIT = 2 * 1024 ** 3
-CUDA_LIBRARY_PREFIXES = (
-    "torch_cuda",
-    "cublas",
-    "cudart",
-    "cudnn",
-    "cufft",
-    "cupti",
-    "curand",
-    "cusolver",
-    "cusparse",
-    "nvjitlink",
-    "nvrtc",
+ROOT = Path(__file__).resolve().parents[1]
+CUDA_PREFIXES = (
+    "torch_cuda", "cublas", "cudart", "cudnn", "cufft", "cupti", "curand",
+    "cusolver", "cusparse", "nvjitlink", "nvrtc",
 )
+INSTALLER_LIMIT = 2 * 1024 ** 3
 
 
-def is_cuda_library(name: str) -> bool:
-    """Whether a file is a CUDA library that a GPU build keeps outside the app."""
-    lowered = name.casefold()
-    return lowered.endswith(".dll") and lowered.startswith(CUDA_LIBRARY_PREFIXES)
+def is_cuda_library(path: Path):
+    return path.suffix.lower() == ".dll" and path.name.lower().startswith(CUDA_PREFIXES)
 
 
-def move_cuda_libraries(bundle: Path, destination: Path) -> int:
-    """Move CUDA libraries out of a frozen backend. Returns the bytes moved."""
-    moved = 0
+def checksum(path):
+    with path.open("rb") as stream:
+        return file_digest(stream, "sha256").digest()
+
+
+def externalize_cuda(bundle: Path, destination: Path):
+    libraries = {path.name: path for path in bundle.rglob("*.dll") if is_cuda_library(path)}
+    if "torch_cuda.dll" not in libraries:
+        raise RuntimeError("The worker must be built with a CUDA-enabled Torch wheel")
     destination.mkdir(parents=True, exist_ok=True)
-    for path in sorted(bundle.rglob("*.dll")):
-        if not is_cuda_library(path.name):
-            continue
-        moved += path.stat().st_size
-        os.replace(path, destination / path.name)
-    if not (destination / "torch_cuda.dll").is_file():
-        raise RuntimeError(f"冻结后端里没有 torch_cuda.dll，这不是 GPU 环境: {bundle}")
-    return moved
+    for name, source in libraries.items():
+        existing = destination / name
+        if existing.exists() and (source.stat().st_size != existing.stat().st_size
+                                  or checksum(source) != checksum(existing)):
+            raise RuntimeError(f"CUDA library differs from {existing}. Select a new runtime directory.")
+    with TemporaryDirectory(prefix="soundbot-cuda-", dir=destination) as temporary:
+        for name, source in libraries.items():
+            target = destination / name
+            if not target.exists():
+                staging = Path(temporary) / name
+                shutil.copy2(source, staging)
+                os.replace(staging, target)
+            source.unlink()
 
 
-def verify_unpacked(unpacked: Path) -> None:
-    """The installer must hold a working backend but neither external part."""
-    resources = unpacked / "resources"
-    backend = resources / "backend" / "soundbot-backend"
-    release_build.verify_native_backend_bundle(backend)
-    release_build.verify_frozen_runtime_assets(backend, "windows")
-    if (resources / "models").exists():
-        raise RuntimeError("安装包里不应该有模型目录")
-    left = [path.name for path in backend.rglob("*.dll") if is_cuda_library(path.name)]
-    if left:
-        raise RuntimeError(f"安装包里不应该有 CUDA 库: {left}")
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime-dir", type=Path, required=True)
-    arguments = parser.parse_args()
-    runtime = arguments.runtime_dir.resolve()
-
-    release_build.resolve_native_target("windows")
-    release_build.verify_release_metadata()
-    release_build.verify_packaged_models(runtime / "models")
-    release_build.clean_build_dirs()
-
-    os.environ["SOUNDBOT_EXTERNAL_CUDA"] = "1"
-    release_build.build_backend(install_dependencies=False)
-    moved = move_cuda_libraries(BACKEND_BUNDLE, runtime / "cuda")
-    release_build.log(f"CUDA 库已移到 {runtime / 'cuda'} ({moved / 1024 ** 3:.2f} GB)")
-
-    release_build.run_command(
-        ["npx", "--no-install", "electron-builder", "--win", "--x64",
-         "--config", str(BUILDER_CONFIG)],
-        cwd=release_build.PROJECT_ROOT,
-        env=release_build.official_npm_environment(),
-        capture=False,
-    )
-
-    verify_unpacked(release_build.ELECTRON_DIST_DIR / "win-unpacked")
-    installers = sorted(release_build.ELECTRON_DIST_DIR.glob("*.exe"))
-    if len(installers) != 1:
-        raise RuntimeError(f"应该恰好有一个安装包，实际: {[item.name for item in installers]}")
-    size = installers[0].stat().st_size
-    if size >= INSTALLER_LIMIT:
-        raise RuntimeError(f"安装包达到 2 GiB 上限: {installers[0]}")
-    release_build.log(f"安装包: {installers[0]} ({size / 1024 ** 2:.0f} MB)", "SUCCESS")
-    release_build.log(f"SOUNDBOT_MODELS_PATH = {runtime / 'models'}")
-    release_build.log(f"SOUNDBOT_CUDA_DIR = {runtime / 'cuda'}")
-    return 0
+    parser.add_argument("--native-media", type=Path, help="Staged by prepare_native_media.sh")
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--worker-only", action="store_true")
+    args = parser.parse_args()
+    build.resolve_native_target("windows")
+    if not args.worker_only and args.native_media is None:
+        parser.error("--native-media is required unless --worker-only is set")
+    runtime = args.runtime_dir.resolve()
+    build.verify_packaged_models(runtime / "models")
+    out = args.out.resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    with TemporaryDirectory(prefix="soundbot-freeze-") as temporary:
+        subprocess.run([
+            sys.executable, "-m", "PyInstaller", "--noconfirm",
+            "--workpath", temporary, "--distpath", str(out / "gpu-backend"),
+            str(ROOT / "gpu/backend/main.spec"),
+        ], cwd=ROOT, env={**os.environ, "SOUNDBOT_EXTERNAL_CUDA": "1"}, check=True)
+    worker = out / "gpu-backend/soundbot-backend"
+    build.verify_native_backend_bundle(worker)
+    externalize_cuda(worker, runtime / "cuda")
+    if args.worker_only:
+        print(worker)
+        return
+    target = out / "native"
+    subprocess.run([
+        "node", str(ROOT / "scripts/pack_rust.mjs"), "--release",
+        "--native-media", str(args.native_media.resolve()),
+        "--cuda-worker", str(worker), "--out", str(target),
+    ], cwd=ROOT, check=True)
+    [installer] = (target / "installer").glob("SoundBot-CUDA-Setup-*.exe")
+    if installer.stat().st_size >= INSTALLER_LIMIT:
+        raise RuntimeError(f"Installer exceeds the NSIS size limit: {installer}")
+    print(installer)
+    print(f"SOUNDBOT_MODELS_PATH = {runtime / 'models'}")
+    print(f"SOUNDBOT_CUDA_DIR = {runtime / 'cuda'}")
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()

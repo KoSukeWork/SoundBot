@@ -1,28 +1,59 @@
 /**
  * SoundBot - AI 音效管理器 (PyInstaller 一体化版本)
- * Copyright (C) 2026 Nagisa_Huckrick (胡杨)
+ * Copyright (C) 2026 Huckrick and SoundBot contributors
  *
  * 前后端一体化打包，无需单独安装 Python 环境
  */
 
-const { app, BrowserWindow, Menu, ipcMain, dialog, protocol, shell, safeStorage } = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, dialog, protocol, shell, safeStorage, session, nativeImage, clipboard } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 const { spawn } = require('child_process');
+const { randomUUID } = require('crypto');
 const net = require('net');
-const crypto = require('crypto');
-const { switchStorage } = require('./assets/main/storage-switch.cjs');
+const locale = require('./assets/locale');
+const { createGpuWorker } = require('./assets/gpu-worker');
 const audioCapabilityManifest = require('./config/audio_capabilities.json');
 const supportedAudioExtensions = new Set(Object.keys(audioCapabilityManifest.formats || {}));
 const supportedAudioFilterExtensions = [...supportedAudioExtensions].map((value) => value.slice(1));
+const projectUrl = 'https://github.com/Huckrick/SoundBot';
+const creditLinks = Object.freeze({
+  source: projectUrl,
+  license: `${projectUrl}/blob/main/LICENSE`,
+  credits: `${projectUrl}/blob/main/docs/credits.md`,
+  misans: 'https://hyperos.mi.com/font/en/about/',
+  'misans-license': 'https://hyperos.mi.com/font/en/download/',
+  audio: `${projectUrl}/blob/main/tests/build/licenses/RUST_AUDIO_NOTICES.txt`,
+  loudness: 'https://github.com/jiixyj/libebur128/blob/master/COPYING',
+  ucs: 'https://universalcategorysystem.com/',
+  middleware: `${projectUrl}/blob/main/docs/middleware.md`,
+  issues: `${projectUrl}/issues`
+});
 
-// Apply the override before logs, secrets, or Chromium touch userData.
-if (process.env.SOUNDBOT_USER_DATA_DIR) {
-  app.setPath('userData', path.resolve(process.env.SOUNDBOT_USER_DATA_DIR));
+const rustPreview = !app.isPackaged && process.env.SOUNDBOT_BACKEND === 'rust-preview';
+const nativeMarker = name => fs.existsSync(path.join(process.resourcesPath, 'backend', 'soundbot-backend', `${name}.json`));
+const rustProduction = app.isPackaged && nativeMarker('rust-native');
+const rustNativePreview = app.isPackaged
+  ? nativeMarker('rust-native-preview')
+  : process.env.SOUNDBOT_BACKEND === 'rust-native-preview';
+const rustNative = rustProduction || rustNativePreview;
+const rustIntegrated = !rustNative && process.env.SOUNDBOT_BACKEND === 'rust-integrated';
+const sourcePython = rustIntegrated && !app.isPackaged ? process.env.SOUNDBOT_DEV_PYTHON : null;
+const sourceBackend = path.join(__dirname, 'backend', 'main.py');
+const userDataOverride = rustNativePreview
+  ? process.env.SOUNDBOT_RUST_NATIVE_DATA || path.join(app.getPath('appData'), 'SoundBot Rust Preview')
+  : rustPreview || rustIntegrated
+    ? fs.mkdtempSync(path.join(os.tmpdir(), 'soundbot-rust-preview-'))
+    : process.env.SOUNDBOT_USER_DATA_DIR;
+if (rustNativePreview && !path.isAbsolute(userDataOverride)) throw new Error('SOUNDBOT_RUST_NATIVE_DATA must be absolute');
+if (userDataOverride && path.isAbsolute(userDataOverride)) {
+  fs.mkdirSync(userDataOverride, { recursive: true, mode: 0o700 });
+  app.setPath('userData', userDataOverride);
 }
 
 // 自定义协议：用于在渲染进程中安全加载本地音频
-const AUDIO_PROTOCOL = 'soundmind-audio';
+const AUDIO_PROTOCOL = 'soundbot-audio';
 
 // 必须在 app.ready 之前调用
 protocol.registerSchemesAsPrivileged([
@@ -30,10 +61,63 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 let mainWindow;
+let interfaceLocale = locale.create();
+let savedInterfaceLocale = null;
+const t = (key, args) => interfaceLocale.t(key, args);
+const interfaceSettingsPath = () => path.join(app.getPath('userData'), 'interface.json');
+
+function detectSystemLocale() {
+  const preferred = typeof app.getPreferredSystemLanguages === 'function'
+    ? app.getPreferredSystemLanguages()
+    : [];
+  const appLocale = typeof app.getLocale === 'function' ? app.getLocale() : '';
+  return locale.resolve([...preferred, appLocale]);
+}
+
+function loadInterfaceLocale() {
+  try {
+    savedInterfaceLocale = locale.normalize(JSON.parse(fs.readFileSync(interfaceSettingsPath(), 'utf8')).locale);
+  } catch (error) {
+    savedInterfaceLocale = null;
+    if (error.code !== 'ENOENT') console.warn('[Locale] Could not read interface preference:', error);
+  }
+  interfaceLocale = locale.create(savedInterfaceLocale || detectSystemLocale());
+}
+
+function saveInterfaceLocale(value) {
+  const file = interfaceSettingsPath();
+  const staged = `${file}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(staged, JSON.stringify({ locale: value }), { flag: 'wx', mode: 0o600 });
+    fs.renameSync(staged, file);
+    savedInterfaceLocale = value;
+  } catch (error) {
+    console.warn('[Locale] Could not save interface preference:', error);
+    try { fs.rmSync(staged, { force: true }); } catch (cleanupError) {
+      console.warn('[Locale] Could not remove staged interface preference:', cleanupError);
+    }
+  }
+}
+const desktopToken = randomUUID();
+const gpuWorker = createGpuWorker({
+  packaged: app.isPackaged, resources: process.resourcesPath, appRoot: __dirname,
+  token: desktopToken, profile: getUserDataDir
+});
+let dawDirectory = null;
+let dawPreferenceChecked = false;
+const dawPreferencePath = () => path.join(getUserDataDir(), 'daw-directory.json');
+const middlewareFolders = new Map();
+const middlewareProjects = Object.freeze({
+  fmod: { extension: 'fspro', name: 'FMOD Studio', folder: 'Assets' },
+  cri: { extension: 'atmcproject', name: 'CRI Atom Craft', folder: 'Materials' }
+});
+const dragDeliveries = new Map();
+let dragIcon;
 let backendProcess = null;
 let backendStartupPromise = null;
 let ipcHandlersInitialized = false;
-let backendPort = Number(process.env.SOUNDBOT_PORT || 43817);
+let backendPort = Number(process.env.SOUNDBOT_PORT || 8000);
+let openPluginEditors = 0;
 let backendOrigin = `http://127.0.0.1:${backendPort}`;
 let backendWsOrigin = `ws://127.0.0.1:${backendPort}`;
 let apiBaseUrl = `${backendOrigin}/api/v1`;
@@ -44,8 +128,8 @@ let rendererBridgeReady = false;
 let rendererPreloadFailure = null;
 const activeBackendRequests = new Map();
 let quitInProgress = false;
-let storageChanging = false;
-let backendControlToken = '';
+let pendingConfirmation;
+const pluginEditorSessions = new Set();
 let pendingSplashState = {
   status: '正在启动服务…',
   progress: '初始化中',
@@ -90,6 +174,7 @@ function initializeMainLogging() {
   };
   try {
     app.setAppLogsPath();
+    if (userDataOverride) app.setAppLogsPath(path.join(getUserDataDir(), 'logs'));
     const logDir = app.getPath('logs');
     fs.mkdirSync(logDir, { recursive: true });
     mainLogPath = path.join(logDir, 'soundbot-main.log');
@@ -173,25 +258,8 @@ function writeSecureSecrets(secrets) {
   secureSecretsCache = secrets;
 }
 
-function getSafeStorageStatus() {
-  const encryptionAvailable = safeStorage.isEncryptionAvailable();
-  let backend = null;
-  if (encryptionAvailable && typeof safeStorage.getSelectedStorageBackend === 'function') {
-    try {
-      backend = safeStorage.getSelectedStorageBackend();
-    } catch (error) {
-      console.warn('[Secrets] Failed to inspect safeStorage backend:', error);
-    }
-  }
-  // Linux's basic_text backend is obfuscation, not OS-backed encryption.  It
-  // is outside the supported release targets and must not be advertised as a
-  // secure credential store.
-  const available = encryptionAvailable && backend !== 'basic_text';
-  return { available, backend };
-}
-
-function isSecureStorageAvailable() {
-  return getSafeStorageStatus().available;
+async function isSecureStorageAvailable() {
+  return ['darwin', 'win32'].includes(process.platform) && await safeStorage.isAsyncEncryptionAvailable();
 }
 
 function secretKeyFor(scope, provider) {
@@ -206,17 +274,22 @@ function hasEncryptedSecret(key) {
   return typeof secrets[key] === 'string' && secrets[key].length > 0;
 }
 
-function decryptStoredSecret(key) {
+async function decryptStoredSecret(key) {
   validateSecretKey(key);
-  if (!isSecureStorageAvailable()) return null;
   const encoded = readSecureSecrets()[key];
   if (!encoded) return null;
-  return safeStorage.decryptString(Buffer.from(encoded, 'base64'));
+  if (!await isSecureStorageAvailable()) {
+    const error = new Error('已保存密钥当前无法由系统安全存储解密');
+    error.code = 'ENCRYPTION_UNAVAILABLE';
+    throw error;
+  }
+  const { result } = await safeStorage.decryptStringAsync(Buffer.from(encoded, 'base64'));
+  return result;
 }
 
-function setStoredSecret(key, value) {
+async function setStoredSecret(key, value) {
   validateSecretKey(key);
-  if (!isSecureStorageAvailable()) {
+  if (!await isSecureStorageAvailable()) {
     const error = new Error('系统安全存储当前不可用');
     error.code = 'ENCRYPTION_UNAVAILABLE';
     throw error;
@@ -226,8 +299,8 @@ function setStoredSecret(key, value) {
     error.code = 'INVALID_SECRET';
     throw error;
   }
-  const secrets = { ...readSecureSecrets() };
-  secrets[key] = safeStorage.encryptString(value).toString('base64');
+  const encrypted = await safeStorage.encryptStringAsync(value);
+  const secrets = { ...readSecureSecrets(), [key]: encrypted.toString('base64') };
   writeSecureSecrets(secrets);
 }
 
@@ -276,13 +349,9 @@ function redactLegacyConfigSecrets(configData) {
   return { sanitized, migrated };
 }
 
-function migrateLegacyPlaintextSecrets() {
+async function migrateLegacyPlaintextSecrets() {
   const configPath = path.join(getUserDataDir(), 'ai_config.json');
   if (!fs.existsSync(configPath)) return { success: true, migrated: 0 };
-  if (!isSecureStorageAvailable()) {
-    console.warn('[Secrets] Legacy plaintext migration pending: OS secure storage is unavailable');
-    return { success: false, pending: true, migrated: 0 };
-  }
 
   let parsed;
   try {
@@ -295,12 +364,16 @@ function migrateLegacyPlaintextSecrets() {
   const { sanitized, migrated } = redactLegacyConfigSecrets(parsed);
   const hasApiKeyFields = JSON.stringify(parsed) !== JSON.stringify(sanitized);
   if (!hasApiKeyFields) return { success: true, migrated: 0 };
+  if (migrated.length && !await isSecureStorageAvailable()) {
+    console.warn('[Secrets] Legacy plaintext migration pending: OS secure storage is unavailable');
+    return { success: false, pending: true, migrated: 0 };
+  }
 
   const originalSecrets = { ...readSecureSecrets() };
   try {
     for (const { key, value } of migrated) {
       if (!hasEncryptedSecret(key)) {
-        setStoredSecret(key, value);
+        await setStoredSecret(key, value);
       }
     }
     const temporaryPath = `${configPath}.tmp-${process.pid}`;
@@ -357,7 +430,7 @@ function registerAudioProtocol() {
         : parsed.pathname;
       const filePath = decodeURIComponent(encodedPath);
 
-      if (!filePath || !path.isAbsolute(filePath) || !fs.existsSync(filePath)) {
+      if (!filePath || !path.isAbsolute(filePath) || !supportedAudioExtensions.has(path.extname(filePath).toLowerCase()) || !fs.existsSync(filePath)) {
         callback({ error: -6 });
         return;
       }
@@ -387,6 +460,15 @@ function getBackendExecutable() {
     ? 'soundbot-backend.exe'
     : 'soundbot-backend';
 
+  if (rustPreview || (rustNative && !app.isPackaged)) {
+    const profile = process.env.SOUNDBOT_RUST_PROFILE === 'release' ? 'release' : 'debug';
+    const executable = path.join(__dirname, 'rust-backend', 'target', profile, exeName);
+    return fs.existsSync(executable) ? executable : null;
+  }
+  if (sourcePython) {
+    return path.isAbsolute(sourcePython) && fs.existsSync(sourcePython) ? sourcePython : null;
+  }
+
   // 可能的路径（按优先级）
   const possiblePaths = [
     // 1. 生产环境 - extraResources 路径
@@ -413,6 +495,13 @@ function getBackendExecutable() {
   console.error('[Backend] ✗ Backend executable not found. Tried paths:');
   possiblePaths.forEach(p => console.error(`  - ${p}`));
   return null;
+}
+
+function getRustWorker(backendDir) {
+  const suffix = process.platform === 'win32' ? '.exe' : '';
+  return app.isPackaged
+    ? path.join(backendDir, `soundbot-rust-worker${suffix}`)
+    : path.join(__dirname, 'rust-backend', 'target', 'debug', `soundbot-backend${suffix}`);
 }
 
 /**
@@ -465,70 +554,6 @@ function verifyBackendIntegrity(backendDir) {
  * 自动检索模型目录
  * 优先级：环境变量 > 应用目录 > 用户数据目录 > 开发目录
  */
-function findModelsDir() {
-  // An explicit override is authoritative, including when it intentionally
-  // points at a missing directory for diagnostics. Falling through to the
-  // bundled model would make configuration mistakes and missing-model tests
-  // look healthy.
-  const envPath = process.env.SOUNDBOT_MODELS_PATH;
-  if (envPath) {
-    const explicitPath = path.resolve(envPath);
-    console.log(`[Models] Using explicit model directory: ${explicitPath}`);
-    return explicitPath;
-  }
-
-  const possiblePaths = [];
-
-  // 2. 应用资源目录
-  possiblePaths.push(path.join(process.resourcesPath, 'models'));
-  possiblePaths.push(path.join(getAppRootDir(), 'models'));
-
-  // 3. 用户数据目录
-  possiblePaths.push(path.join(getUserDataDir(), 'models'));
-
-  // 4. 开发环境
-  possiblePaths.push(path.join(__dirname, 'models'));
-  possiblePaths.push(path.join(__dirname, '..', 'models'));
-
-  console.log('[Models] Searching for models directory...');
-
-  // 查找第一个包含 clap 子目录的路径
-  for (const modelsPath of possiblePaths) {
-    const clapDir = path.join(modelsPath, 'clap');
-    console.log(`[Models] Checking: ${modelsPath}`);
-    if (fs.existsSync(clapDir) && fs.statSync(clapDir).isDirectory()) {
-      console.log(`[Models] ✓ Found models directory: ${modelsPath}`);
-      return modelsPath;
-    }
-  }
-
-  // 没找到，返回第一个路径（用于错误提示）
-  const defaultPath = possiblePaths[0] || path.join(getUserDataDir(), 'models');
-  console.log(`[Models] ✗ Models not found, using default: ${defaultPath}`);
-  return defaultPath;
-}
-
-/**
- * 检查模型是否存在
- */
-function checkModels() {
-  const modelsDir = findModelsDir();
-  const clapDir = path.join(modelsDir, 'clap');
-
-  return {
-    exists: fs.existsSync(clapDir) && fs.statSync(clapDir).isDirectory(),
-    path: modelsDir
-  };
-}
-
-// ==================== 后端管理 ====================
-
-// backend/pyi_rth_external_cuda.py exits with this before the port handshake.
-const MISSING_GPU_LIBRARIES_EXIT_CODE = 78;
-
-/**
- * 查找可用端口（从 startPort 开始递增）
- */
 function findFreePort(startPort) {
   return new Promise((resolve) => {
     const server = net.createServer();
@@ -555,66 +580,78 @@ function updateBackendEndpoint(port) {
 /**
  * 启动后端服务
  */
-async function startBackend({ paused = false } = {}) {
-  migrateLegacyPlaintextSecrets();
+async function startBackend() {
+  await gpuWorker.stop();
   if (backendProcess) {
     console.log('[Backend] Backend service already running');
     return { success: true };
   }
 
   // 找可用端口，避免 "Address already in use" 错误
-  const freePort = await findFreePort(backendPort);
-  if (freePort !== backendPort) {
-    console.log(`[Backend] Port ${backendPort} busy, switching to ${freePort}`);
-    updateBackendEndpoint(freePort);
-  }
-
-  // 检查模型
-  const modelStatus = checkModels();
-  if (!modelStatus.exists) {
-    console.warn('[Backend] Model files not found:', modelStatus.path);
-    console.warn('[Backend] Starting without CLAP; management and keyword search remain available.');
+  if (!rustPreview && !rustIntegrated && !rustNative) {
+    const freePort = await findFreePort(backendPort);
+    if (freePort !== backendPort) {
+      console.log(`[Backend] Port ${backendPort} busy, switching to ${freePort}`);
+      updateBackendEndpoint(freePort);
+    }
   }
 
   // 获取后端可执行文件
-  const sourcePython = !app.isPackaged && process.env.SOUNDBOT_PYTHON;
-  const backendExe = sourcePython ? path.resolve(sourcePython) : getBackendExecutable();
+  const backendExe = getBackendExecutable();
   if (!backendExe) {
     return { success: false, error: '未找到后端可执行文件' };
   }
 
   // 验证后端目录完整性
-  const backendDir = sourcePython ? path.join(__dirname, 'backend') : path.dirname(backendExe);
-  const backendArgs = sourcePython ? [path.join(backendDir, 'main.py')] : [];
-  if (sourcePython && !fs.existsSync(backendExe)) {
-    return { success: false, error: `Python 环境不存在: ${backendExe}` };
-  }
-  if (!sourcePython && !verifyBackendIntegrity(backendDir)) {
+  const backendDir = path.dirname(backendExe);
+  if (!rustPreview && !rustNative && !sourcePython && !verifyBackendIntegrity(backendDir)) {
     return { success: false, error: '后端文件不完整' };
   }
 
   // 设置环境变量
-  backendControlToken = crypto.randomBytes(32).toString('hex');
   const env = {
     ...process.env,
     SOUNDBOT_PORT: String(backendPort),
-    SOUNDBOT_MODELS_PATH: modelStatus.path,
+    SOUNDBOT_IPC_TOKEN: desktopToken,
+    SOUNDBOT_REQUIRE_DESKTOP_TOKEN: '1',
     SOUNDBOT_USER_DATA_DIR: getUserDataDir(),
-    SOUNDBOT_CONTROL_TOKEN: backendControlToken,
-    SOUNDBOT_START_PAUSED: paused ? '1' : '0',
     PYTHONUNBUFFERED: '1',
     PYTHONIOENCODING: 'utf-8'
   };
+  if (rustPreview) {
+    for (const variable of ['SOUNDBOT_RUST_SNAPSHOT', 'SOUNDBOT_RUST_AUDIO_ROOT']) {
+      if (!path.isAbsolute(env[variable] || '')) {
+        console.error(`[Backend] Rust preview requires an absolute ${variable}`);
+        return { success: false, error: '后端文件不完整' };
+      }
+    }
+  }
+  if (rustIntegrated) {
+    const worker = getRustWorker(backendDir);
+    if (!fs.existsSync(worker)) {
+      console.error('[Backend] Rust worker is missing:', worker);
+      return { success: false, error: '后端文件不完整' };
+    }
+    env.SOUNDBOT_RUST_WORKER = worker;
+    env.SOUNDBOT_MANAGED_BACKEND = '1';
+    env.SOUNDBOT_PORT = '0';
+  }
+  if (rustNative) {
+    delete env.SOUNDBOT_RUST_WORKER;
+    delete env.SOUNDBOT_SQLITE_DLL;
+    if (app.isPackaged) delete env.SOUNDBOT_NATIVE_FFMPEG_LIBS;
+    env.SOUNDBOT_PORT = '0';
+  }
 
   console.log(`[Backend] Starting backend: ${backendExe}`);
   console.log(`[Backend] Working directory: ${backendDir}`);
-  console.log(`[Backend] Model path: ${env.SOUNDBOT_MODELS_PATH}`);
 
   try {
     // 启动后端进程
-    backendProcess = spawn(backendExe, backendArgs, {
+    const args = rustNative ? ['--native-service'] : sourcePython ? [sourceBackend] : [];
+    const child = spawn(backendExe, args, {
       env,
-      cwd: backendDir,
+      cwd: sourcePython ? path.dirname(sourceBackend) : backendDir,
       stdio: ['pipe', 'pipe', 'pipe'],
       detached: false,
       // Keep the console-mode PyInstaller executable (stdout carries the
@@ -622,11 +659,11 @@ async function startBackend({ paused = false } = {}) {
       // console window in the installed Windows application.
       windowsHide: true
     });
+    backendProcess = child;
 
     // The Python process performs a final bind check and announces the actual
     // port before starting Uvicorn. Treat that handshake as authoritative so
     // a process racing for the Electron-probed port cannot split the app.
-    let missingGpuLibraries = false;
     let resolvePortHandshake;
     let portHandshakeSettled = false;
     let stdoutHandshakeBuffer = '';
@@ -639,13 +676,15 @@ async function startBackend({ paused = false } = {}) {
     });
 
     // 日志处理
-    backendProcess.stdout.on('data', (data) => {
+    child.stdout.on('data', (data) => {
       const rawText = data.toString();
       const text = rawText.trim();
       if (text) console.log(`[Backend] ${text}`);
       stdoutHandshakeBuffer = `${stdoutHandshakeBuffer}${rawText}`;
-      const match = stdoutHandshakeBuffer.match(/BOUND_PORT=(\d{1,5})/);
-      if (match) {
+      const match = rustPreview || rustNative
+        ? stdoutHandshakeBuffer.match(/(?:^|\r?\n)BOUND_PORT=(\d{1,5})\r?\n/)
+        : stdoutHandshakeBuffer.match(/BOUND_PORT=(\d{1,5})\r?\n/);
+      if (match && !portHandshakeSettled) {
         try {
           updateBackendEndpoint(Number(match[1]));
           console.log(`[Backend] Confirmed bound port ${backendPort}`);
@@ -658,52 +697,50 @@ async function startBackend({ paused = false } = {}) {
       stdoutHandshakeBuffer = stdoutHandshakeBuffer.slice(-4096);
     });
 
-    backendProcess.stderr.on('data', (data) => {
+    child.stderr.on('data', (data) => {
       const text = data.toString().trim();
       if (text) console.error(`[Backend] ${text}`);
     });
 
-    backendProcess.on('error', (error) => {
-      console.error('[Backend] Process error:', error);
-      backendProcess = null;
-      backendStartupPromise = null;
-      backendSecretsHydrated = false;
+    const clearProcess = () => {
+      if (backendProcess === child) {
+        gpuWorker.stop().catch(error => console.error('[GPU] Shutdown:', error));
+        backendProcess = null;
+        backendSecretsHydrated = false;
+      }
       resolvePortHandshake(null);
+    };
+    child.on('error', (error) => {
+      console.error('[Backend] Process error:', error);
+      clearProcess();
     });
 
-    backendProcess.on('exit', (code, signal) => {
+    child.on('exit', (code, signal) => {
       console.log(`[Backend] Process exited, code: ${code}, signal: ${signal}`);
-      if (code === MISSING_GPU_LIBRARIES_EXIT_CODE) missingGpuLibraries = true;
-      backendProcess = null;
-      backendStartupPromise = null;
-      backendSecretsHydrated = false;
-      resolvePortHandshake(null);
+      clearProcess();
     });
 
     let handshakeTimer;
     const announcedPort = await Promise.race([
       portHandshake,
       new Promise((resolve) => {
-        handshakeTimer = setTimeout(() => resolve(null), 10000);
+        handshakeTimer = setTimeout(() => resolve(null), 90000);
       })
     ]);
     clearTimeout(handshakeTimer);
     if (!announcedPort) {
       console.error('[Backend] ✗ Port handshake timeout');
       if (backendProcess && backendProcess.exitCode === null) backendProcess.kill();
-      return {
-        success: false,
-        error: missingGpuLibraries
-          ? '找不到 GPU 运行库：请把环境变量 SOUNDBOT_CUDA_DIR 设为存放 torch_cuda.dll 的文件夹，然后重新打开软件。'
-          : '后端端口握手失败'
-      };
+      return { success: false, error: '后端端口握手失败' };
     }
 
     const health = await waitForBackendHealth(120000);
     if (health.success) {
+      if (rustNative) gpuWorker.start(backendPort);
       console.log('[Backend] ✓ Backend service started successfully');
     } else {
       console.error(`[Backend] ✗ ${health.error}`);
+      if (backendProcess === child) await stopBackend();
     }
     return health;
 
@@ -718,15 +755,20 @@ async function waitForBackendHealth(timeoutMs = 120000) {
 
   while (Date.now() - startedAt < timeoutMs) {
     if (!backendProcess || backendProcess.exitCode !== null) {
-      const code = backendProcess ? backendProcess.exitCode : 'unknown';
-      return { success: false, error: `后端进程意外退出 (code: ${code})` };
+      const code = backendProcess?.exitCode ?? 'unknown';
+      return { success: false, error: '后端进程意外退出 (code: {code})', errorArgs: { code } };
     }
     const controller = new AbortController();
     const requestTimer = setTimeout(() => controller.abort(), 2000);
     try {
-      const res = await fetch(`${apiBaseUrl}/health`, { signal: controller.signal });
+      const res = await fetch(`${apiBaseUrl}/health`, { signal: controller.signal, redirect: 'error' });
       if (res.ok) {
         const payload = await res.json().catch(() => null);
+        if (rustIntegrated && payload?.version === app.getVersion()
+          && payload?.rust_worker !== 'soundbot-worker/1') {
+          console.error('[Backend] Rust worker protocol was not confirmed');
+          return { success: false, error: '后端文件不完整' };
+        }
         if (payload?.status === 'degraded' && payload?.audio_decoder_available === false) {
           return {
             success: false,
@@ -738,6 +780,8 @@ async function waitForBackendHealth(timeoutMs = 120000) {
           payload?.status === 'healthy'
           && payload?.audio_decoder_available === true
           && payload?.version === app.getVersion()
+          && (!rustPreview || payload?.runtime === 'rust-probe')
+          && (!rustNative || payload?.runtime === (rustProduction ? 'rust-native' : 'rust-native-preview'))
         ) {
           return { success: true };
         }
@@ -754,26 +798,16 @@ async function waitForBackendHealth(timeoutMs = 120000) {
 }
 
 async function ensureBackendStarted() {
-  if (storageChanging) return { success: false, error: '数据目录切换中，请等待完成' };
-  if (backendProcess) {
-    const result = await waitForBackendHealth();
-    if (result.success) await hydrateBackendAISecrets();
-    return result;
-  }
-
   if (backendStartupPromise) {
     return await backendStartupPromise;
   }
+  if (backendProcess) {
+    return await waitForBackendHealth();
+  }
 
   backendStartupPromise = startBackend()
-    .then(async (result) => {
-      if (result.success) await hydrateBackendAISecrets();
-      return result;
-    })
     .finally(() => {
-      if (!backendProcess) {
-        backendStartupPromise = null;
-      }
+      backendStartupPromise = null;
     });
 
   return await backendStartupPromise;
@@ -848,7 +882,10 @@ async function throwBackendResponseError(response) {
 }
 
 async function requestBackendJson(url, options = {}) {
-  const response = await fetch(url, options);
+  if (new URL(url).origin !== backendOrigin) throw new Error('本地后端地址无效');
+  const headers = new Headers(options.headers);
+  headers.set('X-SoundBot-IPC', desktopToken);
+  const response = await fetch(url, { ...options, headers, redirect: 'error' });
 
   if (!response.ok) {
     await throwBackendResponseError(response);
@@ -892,7 +929,7 @@ function normalizeSecretUpdate(value) {
   return { action, value: null };
 }
 
-function resolveSecretForRequest(scope, provider, update) {
+async function resolveSecretForRequest(scope, provider, update) {
   const key = secretKeyFor(scope, provider);
   const normalized = normalizeSecretUpdate(update);
   if (normalized.action === 'set') {
@@ -901,21 +938,16 @@ function resolveSecretForRequest(scope, provider, update) {
   if (normalized.action === 'clear') {
     return { key, ...normalized, resolved: '' };
   }
-  if (hasEncryptedSecret(key) && !isSecureStorageAvailable()) {
-    const error = new Error('已保存密钥当前无法由系统安全存储解密');
-    error.code = 'ENCRYPTION_UNAVAILABLE';
-    throw error;
-  }
-  return { key, ...normalized, resolved: decryptStoredSecret(key) || '' };
+  return { key, ...normalized, resolved: await decryptStoredSecret(key) || '' };
 }
 
-function prepareAIConfigRequest(payload = {}) {
+async function prepareAIConfigRequest(payload = {}) {
   const llmProvider = String(payload.llm_provider || '');
   const embeddingProvider = String(payload.embedding_provider || '');
   // Deriving the key also validates provider identifiers before any store or
   // backend operation occurs.
-  const llmSecret = resolveSecretForRequest('llm', llmProvider, payload.llm_secret);
-  const embeddingSecret = resolveSecretForRequest(
+  const llmSecret = await resolveSecretForRequest('llm', llmProvider, payload.llm_secret);
+  const embeddingSecret = await resolveSecretForRequest(
     'embedding', embeddingProvider, payload.embedding_secret
   );
   const llmConfig = stripRendererSecretFields(payload.llm_config);
@@ -951,7 +983,6 @@ function overlaySecureSecretStatus(responseData) {
       }
     }
   }
-  result.secure_storage = getSafeStorageStatus();
   return result;
 }
 
@@ -963,10 +994,10 @@ function restoreSecretStore(snapshot) {
   writeSecureSecrets({ ...(snapshot || {}) });
 }
 
-function applyPersistentSecretUpdates(updates) {
+async function applyPersistentSecretUpdates(updates) {
   for (const update of updates) {
     if (update.action === 'set') {
-      setStoredSecret(update.key, update.value);
+      await setStoredSecret(update.key, update.value);
     } else if (update.action === 'clear') {
       deleteStoredSecret(update.key);
     }
@@ -975,33 +1006,26 @@ function applyPersistentSecretUpdates(updates) {
 
 async function hydrateBackendAISecrets() {
   if (backendSecretsHydrated) return;
-  if (!isSecureStorageAvailable()) {
-    console.warn('[Secrets] Backend credential hydration skipped: secure storage unavailable');
+  if (Object.keys(readSecureSecrets()).length === 0) {
+    backendSecretsHydrated = true;
     return;
   }
-  try {
-    const current = await requestBackendJson(`${apiBaseUrl}/ai/config`);
-    const llmProvider = current?.llm?.provider;
-    const embeddingProvider = current?.embedding?.provider;
-    if (!llmProvider || !embeddingProvider) return;
-    const prepared = prepareAIConfigRequest({
-      llm_provider: llmProvider,
-      llm_config: current?.llm?.config?.[llmProvider] || {},
-      llm_secret: { action: 'keep' },
-      embedding_provider: embeddingProvider,
-      embedding_config: current?.embedding?.config?.[embeddingProvider] || {},
-      embedding_secret: { action: 'keep' }
-    });
-    await requestBackendJson(`${apiBaseUrl}/ai/config`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(prepared.body)
-    });
-    backendSecretsHydrated = true;
-    console.log('[Secrets] Backend runtime credentials hydrated');
-  } catch (error) {
-    console.warn('[Secrets] Backend credential hydration failed:', error?.code || error?.message);
-  }
+  const current = await requestBackendJson(`${apiBaseUrl}/ai/config`);
+  const llmProvider = current?.llm?.provider;
+  const embeddingProvider = current?.embedding?.provider;
+  if (!llmProvider || !embeddingProvider) throw new Error('助手请求失败');
+  const prepared = await prepareAIConfigRequest({
+    llm_provider: llmProvider,
+    llm_config: current.llm.config?.[llmProvider] || {},
+    embedding_provider: embeddingProvider,
+    embedding_config: current.embedding.config?.[embeddingProvider] || {}
+  });
+  await requestBackendJson(`${apiBaseUrl}/ai/config`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(prepared.body)
+  });
+  backendSecretsHydrated = true;
 }
 
 function requireProjectId(value) {
@@ -1015,24 +1039,9 @@ function requireProjectId(value) {
 }
 
 function createBackendRequest(action, data = {}) {
-  const filePath = typeof data === 'string' ? data : (data.filePath || data.path || '');
-  const encodedPath = encodeURIComponent(filePath);
-
   switch (action) {
     case 'health':
       return { url: `${apiBaseUrl}/health` };
-    case 'scan-only':
-      return {
-        url: `${apiBaseUrl}/scan-only`,
-        options: {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            folder_path: data.folderPath,
-            recursive: data.recursive ?? true
-          })
-        }
-      };
     case 'import-async':
       return {
         url: `${apiBaseUrl}/projects/${encodeURIComponent(requireProjectId(data.projectId))}/imports`,
@@ -1074,94 +1083,9 @@ function createBackendRequest(action, data = {}) {
           })
         }
       };
-    case 'index-status':
-      return { url: `${apiBaseUrl}/index/status` };
-    case 'indexed-files':
-      return { url: `${apiBaseUrl}/files` };
-    case 'db-files':
-      return { url: `${apiBaseUrl}/db/files` };
-    case 'db-file':
-      return { url: `${apiBaseUrl}/db/file/${encodedPath}` };
-    case 'db-file-tags':
-      return {
-        url: `${apiBaseUrl}/db/file/${encodeURIComponent(data.path)}/tags`,
-        options: {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ tags: data.tags || [] })
-        }
-      };
-    case 'db-file-delete':
-      return {
-        url: `${apiBaseUrl}/db/file/${encodedPath}`,
-        options: { method: 'DELETE' }
-      };
-    case 'db-stats':
-      return { url: `${apiBaseUrl}/db/stats` };
-    case 'audio-url':
-      return { localOnly: true, result: { success: true, url: `${apiBaseUrl}/audio/${encodedPath}` } };
-    case 'waveform':
-      return { url: `${backendOrigin}/api/waveform?path=${encodedPath}` };
     case 'waveform-by-id':
       return {
         url: `${apiBaseUrl}/files/${encodeURIComponent(data.fileId)}/waveform?project_id=${encodeURIComponent(data.projectId || 'default')}`
-      };
-    case 'waveforms-batch':
-      return {
-        url: `${apiBaseUrl}/waveforms/batch`,
-        options: {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            file_ids: Array.isArray(data.fileIds) ? data.fileIds : [],
-            project_id: data.projectId || 'default'
-          })
-        }
-      };
-    case 'export-clip':
-      return {
-        url: `${backendOrigin}/api/export/clip`,
-        options: {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            path: data.filePath,
-            start: data.start,
-            end: data.end,
-            temp_file: data.tempFile
-          })
-        }
-      };
-    case 'audio-fade':
-      return {
-        url: `${backendOrigin}/api/audio/fade`,
-        options: {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            path: data.filePath,
-            fade_in: data.fadeIn,
-            fade_out: data.fadeOut
-          })
-        }
-      };
-    case 'get-temp-dir':
-      return { url: `${apiBaseUrl}/config/temp-dir` };
-    case 'set-temp-dir':
-      return {
-        url: `${apiBaseUrl}/config/temp-dir`,
-        options: {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ temp_dir: data.tempDir })
-        }
-      };
-    case 'disk-space':
-      return { url: `${apiBaseUrl}/disk-space` };
-    case 'clear-temp-clips':
-      return {
-        url: `${apiBaseUrl}/temp-clips/clear`,
-        options: { method: 'POST' }
       };
     default:
       return null;
@@ -1172,6 +1096,7 @@ function createBackendRequest(action, data = {}) {
  * 停止后端服务
  */
 async function stopBackend() {
+  await gpuWorker.stop();
   for (const controller of activeBackendRequests.values()) controller.abort();
   activeBackendRequests.clear();
   if (!backendProcess) {
@@ -1180,130 +1105,30 @@ async function stopBackend() {
 
   console.log('[Backend] Stopping backend service');
 
+  const child = backendProcess;
   return new Promise((resolve) => {
-    // 发送 SIGTERM
-    if (process.platform === 'win32') {
-      backendProcess.kill();
-    } else {
-      backendProcess.kill('SIGTERM');
-    }
-
-    // 等待进程退出
+    const finish = () => {
+      clearTimeout(timeout);
+      if (backendProcess === child) backendProcess = null;
+      resolve({ success: true });
+    };
     const timeout = setTimeout(() => {
       console.warn('[Backend] Force killing backend process');
-      backendProcess.kill('SIGKILL');
-      backendProcess = null;
-      resolve({ success: true });
+      child.kill('SIGKILL');
+      finish();
     }, 5000);
 
-    backendProcess.on('exit', () => {
-      clearTimeout(timeout);
-      backendProcess = null;
-      resolve({ success: true });
-    });
+    child.once('close', finish);
+    if (rustPreview || rustIntegrated || rustNative) {
+      child.stdin.on('error', () => child.kill());
+      child.stdin.end();
+    } else {
+      child.kill();
+    }
   });
 }
 
 // ==================== 窗口管理 ====================
-
-function storageInfo() {
-  const user = getUserDataDir();
-  const file = path.join(user, 'user_config.json');
-  const settings = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) : {};
-  const selected = process.env.SOUNDBOT_DATA_DIR || settings.dataDir || user;
-  if (!path.isAbsolute(selected)) throw new Error('数据目录必须是绝对路径');
-  return { data_dir: path.resolve(selected), overridden: Boolean(process.env.SOUNDBOT_DATA_DIR), changing: storageChanging };
-}
-
-async function desktopControl(action, body) {
-  const response = await fetch(`${apiBaseUrl}/system/${action}`, {
-    method: 'POST', headers: { 'X-SoundBot-Control': backendControlToken, 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    redirect: 'error',
-    signal: AbortSignal.timeout(10000)
-  });
-  const payload = await response.json();
-  if (!response.ok) throw new Error(payload.message || payload.detail || '后端控制请求失败');
-  return payload;
-}
-
-async function stopBackendForStorage() {
-  const child = backendProcess;
-  if (!child || child.exitCode !== null) return;
-  // Register the exit listener before requesting shutdown to avoid an exit race.
-  let listener;
-  let timer;
-  const exited = new Promise((resolve, reject) => {
-    listener = resolve;
-    child.once('exit', listener);
-    timer = setTimeout(() => reject(new Error('后端仍在正常关闭，请等待退出后再试。未强制结束进程。')), 120000);
-  });
-  // Attach a handler immediately, even if the HTTP request is rejected first.
-  exited.catch(() => {});
-  try {
-    await desktopControl('shutdown');
-    await exited;
-  } finally {
-    clearTimeout(timer);
-    child.removeListener('exit', listener);
-  }
-}
-
-function runStorageTool(args) {
-  const sourcePython = !app.isPackaged && process.env.SOUNDBOT_PYTHON;
-  const executable = sourcePython ? path.resolve(sourcePython) : getBackendExecutable();
-  if (!executable) throw new Error('找不到离线迁移程序');
-  const prefix = sourcePython ? [path.join(__dirname, 'backend', 'main.py')] : [];
-  return new Promise((resolve, reject) => {
-    const child = spawn(executable, [...prefix, '--storage-tool', ...args, '--user-data-dir', getUserDataDir()], {
-      cwd: __dirname, windowsHide: true,
-      env: { ...process.env, SOUNDBOT_USER_DATA_DIR: getUserDataDir(), PYTHONDONTWRITEBYTECODE: '1', PYTHONIOENCODING: 'utf-8' },
-      stdio: ['ignore', 'pipe', 'pipe']
-    });
-    let buffer = '', result, error = '', diagnostics = '';
-    child.stdout.on('data', chunk => {
-      buffer += chunk.toString();
-      const lines = buffer.split(/\r?\n/); buffer = lines.pop();
-      for (const line of lines) {
-        try {
-          const event = JSON.parse(line);
-          if (event.result) result = event.result;
-          if (event.error) error = event.error;
-          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('storage-progress', event);
-        } catch (_) { /* Diagnostics are not migration instructions. */ }
-      }
-    });
-    child.stderr.on('data', chunk => { diagnostics = (diagnostics + chunk.toString()).slice(-4000); });
-    child.on('error', reject);
-    child.on('exit', code => code === 0 && result ? resolve(result) : reject(new Error(error || diagnostics || `迁移程序退出 (${code})`)));
-  });
-}
-
-async function chooseDataDirectory(event) {
-  if (storageChanging) throw new Error('数据目录切换正在进行');
-  if (storageInfo().overridden) throw new Error('当前使用 SOUNDBOT_DATA_DIR 环境变量，请移除覆盖并重启后更改持久设置。');
-  const choice = await showOwnedOpenDialog(event, { title: '选择 SoundBot 数据目录', properties: ['openDirectory', 'createDirectory'] });
-  if (choice.canceled || !choice.filePaths?.length) return { canceled: true };
-  const target = choice.filePaths[0];
-  const existing = ['db', 'chroma_projects', 'metadata-repair-progress.sqlite'].some(name => fs.existsSync(path.join(target, name)));
-  const confirm = await dialog.showMessageBox(mainWindow, {
-    type: 'question', title: '更改数据目录', defaultId: 1, cancelId: 1,
-    message: existing ? '目标目录已有 SoundBot 数据' : '迁移 SoundBot 数据',
-    detail: `${target}\n\n${existing ? '直接使用目标目录的数据，不会覆盖它。' : '复制并校验数据库后切换目录。'}旧数据会改名保留。请先暂停所有工程的索引/导入并等待结束；迁移期间不要退出应用。`,
-    buttons: [existing ? '直接使用目标数据' : '迁移并使用', '取消']
-  });
-  if (confirm.response !== 0) return { canceled: true };
-  storageChanging = true;
-  try {
-    const result = await switchStorage({ target, useExisting: existing }, {
-      stop: stopBackendForStorage, tool: runStorageTool,
-      start: paused => startBackend({ paused }), resume: () => desktopControl('resume')
-    });
-    if (result.warning) await dialog.showMessageBox(mainWindow, { type: 'warning', message: result.warning });
-    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.reload();
-    return result;
-  } finally { storageChanging = false; }
-}
 
 function createWindow() {
   rendererBridgeReady = false;
@@ -1312,12 +1137,13 @@ function createWindow() {
     width: 1440,
     height: 900,
     minWidth: 1200,
-    minHeight: 700,
-    title: 'SoundBot - AI 音效管理器',
+    minHeight: 720,
+    title: rustPreview || rustIntegrated || rustNativePreview ? 'SoundBot (Rust Preview)' : 'SoundBot',
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
       sandbox: true,
+      devTools: false,
       preload: path.join(__dirname, 'preload.js'),
       webSecurity: true,
       allowRunningInsecureContent: false
@@ -1326,8 +1152,24 @@ function createWindow() {
     show: false,
     backgroundColor: '#0a0a0a'
   });
-  mainWindow.on('close', event => {
-    if (storageChanging) event.preventDefault();
+  const contents = mainWindow.webContents;
+  contents.once('did-finish-load', () => {
+    if (!contents.isDestroyed()) {
+      contents.setVisualZoomLevelLimits(1, 1).catch(error => {
+        console.warn('[Renderer] Could not set visual zoom limits:', error.message);
+      });
+    }
+  });
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.on('will-navigate', event => event.preventDefault());
+  mainWindow.webContents.on('before-input-event', (event, input) => {
+    const key = input.key.toLowerCase();
+    const modifier = input.control || input.meta;
+    if (key === 'f12' ||
+        (modifier && ['+', '-', '=', '0'].includes(key)) ||
+        (modifier && (input.shift || input.alt) && ['i', 'j', 'c'].includes(key))) {
+      event.preventDefault();
+    }
   });
 
   // A preload failure removes every desktop API from the renderer while the
@@ -1346,22 +1188,36 @@ function createWindow() {
     }
   });
 
-  // 设置 CSP
-  mainWindow.webContents.session.webRequest.onHeadersReceived((details, callback) => {
+  const webRequest = mainWindow.webContents.session.webRequest;
+  webRequest.onBeforeSendHeaders((details, callback) => {
+    const requestHeaders = { ...details.requestHeaders };
+    const windowId = mainWindow?.webContents?.id;
+    if (windowId && details.webContentsId === windowId &&
+        [backendOrigin, backendWsOrigin].includes(new URL(details.url).origin)) {
+      for (const name of Object.keys(requestHeaders)) {
+        if (name.toLowerCase() === 'x-soundbot-ipc') delete requestHeaders[name];
+      }
+      requestHeaders['X-SoundBot-IPC'] = desktopToken;
+    }
+    callback({ requestHeaders });
+  });
+  webRequest.onHeadersReceived((details, callback) => {
+    if (!mainWindow || details.webContentsId !== mainWindow.webContents.id || details.resourceType !== 'mainFrame') {
+      callback({ responseHeaders: details.responseHeaders });
+      return;
+    }
     callback({
       responseHeaders: {
         ...details.responseHeaders,
         'Content-Security-Policy': [
           "default-src 'self'; " +
-          "script-src 'self' 'unsafe-inline'; " +
+          "script-src 'self'; " +
           "style-src 'self' 'unsafe-inline'; " +
           "font-src 'self'; " +
           "img-src 'self' data: blob:; " +
-          `media-src 'self' blob: soundmind-audio: ${backendOrigin}; ` +
-          `connect-src 'self' ${backendOrigin} ${backendWsOrigin} ` +
-          "https://api.openai.com https://api.moonshot.cn https://api.anthropic.com " +
-          "https://api.deepseek.com https://api.siliconflow.cn " +
-          "https://generativelanguage.googleapis.com;"
+          `media-src 'self' blob: soundbot-audio: ${backendOrigin}; ` +
+          `connect-src 'self' ${backendOrigin} ${backendWsOrigin}; ` +
+          "object-src 'none'; base-uri 'none'; frame-src 'none';"
         ]
       }
     });
@@ -1369,10 +1225,31 @@ function createWindow() {
 
   // 加载页面
   const indexPath = path.join(__dirname, 'index.html');
-  mainWindow.loadFile(indexPath);
+  const query = savedInterfaceLocale
+    ? { locale: savedInterfaceLocale }
+    : { systemLocale: interfaceLocale.locale };
+  mainWindow.loadFile(indexPath, { query });
 
+  mainWindow.on('close', (event) => {
+    const window = mainWindow;
+    if (!window.hasUnsavedMiddlewareEdits) return;
+    event.preventDefault();
+    if (pendingConfirmation?.purpose === 'quit') return;
+    confirmInApp(window, 'quit', {
+      message: t('工作台中有未交付的编辑。'),
+      cancel: t('继续编辑'),
+      confirm: t('丢弃编辑并退出')
+    }).then(accepted => {
+      if (!accepted || window.isDestroyed()) return;
+      window.hasUnsavedMiddlewareEdits = false;
+      window.close();
+    });
+  });
+
+  mainWindow.webContents.on('render-process-gone', () => pendingConfirmation?.resolve(false));
   // 窗口关闭处理
   mainWindow.on('closed', () => {
+    pendingConfirmation?.resolve(false);
     mainWindow = null;
   });
 
@@ -1386,10 +1263,10 @@ function createWindow() {
 function createMenu() {
   const template = [
     {
-      label: '文件',
+      label: t('文件'),
       submenu: [
         {
-          label: '导入文件夹',
+          label: t('导入文件夹'),
           accelerator: 'CmdOrCtrl+O',
           click: () => {
             mainWindow.webContents.send('menu-import-folder');
@@ -1397,7 +1274,7 @@ function createMenu() {
         },
         { type: 'separator' },
         {
-          label: '退出',
+          label: t('退出'),
           accelerator: process.platform === 'darwin' ? 'Cmd+Q' : 'Ctrl+Q',
           click: () => {
             app.quit();
@@ -1406,28 +1283,14 @@ function createMenu() {
       ]
     },
     {
-      label: '编辑',
+      label: t('编辑'),
       submenu: [
-        { role: 'undo' },
-        { role: 'redo' },
+        { role: 'undo', label: t('撤销') },
+        { role: 'redo', label: t('重做') },
         { type: 'separator' },
-        { role: 'cut' },
-        { role: 'copy' },
-        { role: 'paste' }
-      ]
-    },
-    {
-      label: '视图',
-      submenu: [
-        { role: 'reload' },
-        { role: 'forceReload' },
-        { role: 'toggleDevTools', accelerator: 'F12' },
-        { type: 'separator' },
-        { role: 'resetZoom' },
-        { role: 'zoomIn' },
-        { role: 'zoomOut' },
-        { type: 'separator' },
-        { role: 'togglefullscreen' }
+        { role: 'cut', label: t('剪切') },
+        { role: 'copy', label: t('复制') },
+        { role: 'paste', label: t('粘贴') }
       ]
     }
   ];
@@ -1462,7 +1325,70 @@ async function showOwnedOpenDialog(event, options = {}) {
   }
 }
 
+async function validateDawDirectory(directory) {
+  const resolved = await fs.promises.realpath(directory);
+  if (!(await fs.promises.stat(resolved)).isDirectory()) throw new Error(t('DAW 媒体目录不可用'));
+  await fs.promises.access(resolved, fs.constants.W_OK);
+  return resolved;
+}
+
+async function restoreDawDirectory() {
+  if (dawPreferenceChecked) return { directory: dawDirectory, previous: null };
+  dawPreferenceChecked = true;
+  let previous;
+  try {
+    const stored = JSON.parse(await fs.promises.readFile(dawPreferencePath(), 'utf8'));
+    if (typeof stored.directory === 'string' && path.isAbsolute(stored.directory)) previous = stored.directory;
+  } catch (error) {
+    if (error.code !== 'ENOENT') console.warn('[DAW] Could not read media directory preference:', error.code || error.name);
+  }
+  if (!previous || dawDirectory) return { directory: dawDirectory, previous: null };
+  try {
+    const restored = await validateDawDirectory(previous);
+    dawDirectory ??= restored;
+  } catch {
+    // Keep the preference on disk if a volume is disconnected or the directory has moved.
+  }
+  return { directory: dawDirectory, previous };
+}
+
+async function saveDawDirectory(directory) {
+  const preference = dawPreferencePath();
+  const staged = `${preference}.${randomUUID()}.tmp`;
+  try {
+    await fs.promises.writeFile(staged, JSON.stringify({ directory }), { flag: 'wx', mode: 0o600 });
+    await fs.promises.rename(staged, preference);
+    return true;
+  } catch (error) {
+    console.warn('[DAW] Could not save media directory preference:', error.code || error.name);
+    await fs.promises.rm(staged, { force: true }).catch(() => {});
+    return false;
+  }
+}
+
 // ==================== IPC 处理 ====================
+
+function confirmInApp(window, purpose, options) {
+  if (!window || window.isDestroyed() || window.webContents.isLoadingMainFrame()) return Promise.resolve(false);
+  if (pendingConfirmation) {
+    if (purpose !== 'quit') return Promise.resolve(false);
+    pendingConfirmation.resolve(false);
+  }
+  return new Promise(resolve => {
+    const id = randomUUID();
+    pendingConfirmation = {
+      id, purpose, resolve(accepted) {
+        pendingConfirmation = undefined;
+        resolve(accepted);
+      }
+    };
+    try {
+      window.webContents.send('app-confirmation', { id, ...options });
+    } catch {
+      pendingConfirmation.resolve(false);
+    }
+  });
+}
 
 function setupIpcHandlers() {
   ipcMain.handle('audio-capabilities', () => ({
@@ -1494,55 +1420,25 @@ function setupIpcHandlers() {
     }
   });
 
-  // 文件对话框
-  ipcMain.handle('dialog-open', async (event, options) => {
-    return await showOwnedOpenDialog(event, options);
-  });
-
-  ipcMain.handle('dialog-save', async (event, options) => {
-    return await dialog.showSaveDialog(mainWindow, options);
-  });
-
-  ipcMain.handle('dialog-message', async (event, options) => {
-    return await dialog.showMessageBox(mainWindow, options);
-  });
-
-  ipcMain.handle('storage-directory', async (event, action) => {
-    if (action === 'get') return storageInfo();
-    if (action === 'change') return chooseDataDirectory(event);
-    throw new Error('Unknown storage action');
-  });
-
-  ipcMain.handle('mcp-settings', async (event, settings) => {
-    if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame) {
-      throw new Error('Unexpected MCP settings caller');
-    }
-    const ready = await ensureBackendStarted();
-    if (!ready.success) throw new Error(ready.error || 'Backend unavailable');
-    return desktopControl('mcp', settings);
+  ipcMain.on('app-confirmation-result', (event, id, accepted) => {
+    if (event.sender !== mainWindow?.webContents || pendingConfirmation?.id !== id) return;
+    pendingConfirmation.resolve(accepted === true);
   });
 
   // 后端 API 代理
+  ipcMain.handle('gpu-worker', async (event, action, data) => {
+    try {
+      if (event.sender !== mainWindow?.webContents) throw new Error('窗口不可用');
+      return await gpuWorker.request(action, data);
+    } catch (error) {
+      return toBackendError(error, { action });
+    }
+  });
   ipcMain.handle('backend-api', async (event, action, data) => {
     let requestConfig = null;
     let requestKey = null;
     let requestController = null;
     try {
-      if (action === 'start-server') {
-        const result = await ensureBackendStarted();
-        return result?.success === false
-          ? toBackendError(new Error(result.error || '后端启动失败'), { action, code: 'BACKEND_START_FAILED' })
-          : result;
-      }
-
-      if (action === 'stop-server') {
-        return await stopBackend();
-      }
-
-      if (action === 'runtime-config') {
-        return getRuntimeConfig();
-      }
-
       const startupResult = await ensureBackendStarted();
       if (!startupResult.success) {
         return toBackendError(new Error(startupResult.error || '后端未就绪'), {
@@ -1557,10 +1453,6 @@ function setupIpcHandlers() {
           action,
           code: 'UNKNOWN_BACKEND_ACTION'
         });
-      }
-
-      if (requestConfig.localOnly) {
-        return requestConfig.result;
       }
 
       const requestId = data && typeof data === 'object'
@@ -1613,8 +1505,11 @@ function setupIpcHandlers() {
   // Credential-aware AI config proxy.  Plaintext keys never cross back from
   // the Electron main process into the renderer and are never persisted by
   // the Python backend.
-  ipcMain.handle('ai-config', async (event, action, payload = {}) => {
+  async function handleAIConfig(event, action, payload = {}) {
     try {
+      if (event.sender !== mainWindow?.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) {
+        throw new Error('窗口不可用');
+      }
       const startupResult = await ensureBackendStarted();
       if (!startupResult.success) {
         return {
@@ -1629,18 +1524,28 @@ function setupIpcHandlers() {
         return overlaySecureSecretStatus(result);
       }
 
-      if (!['save', 'test'].includes(action)) {
+      if (!['save', 'test', 'prepare-chat'].includes(action)) {
         return { success: false, code: 'UNKNOWN_AI_CONFIG_ACTION', error: '未知 AI 配置操作' };
       }
 
-      const prepared = prepareAIConfigRequest(payload);
+      if (!(await migrateLegacyPlaintextSecrets()).success) {
+        const error = new Error('旧版助手密钥迁移未完成。请检查系统安全存储后重试。');
+        error.code = 'LEGACY_CREDENTIAL_MIGRATION_PENDING';
+        throw error;
+      }
+      if (action === 'prepare-chat') {
+        await hydrateBackendAISecrets();
+        return { success: true };
+      }
+
+      const prepared = await prepareAIConfigRequest(payload);
       const snapshot = action === 'save' ? snapshotSecretStore() : null;
       try {
         if (action === 'save') {
           // Persist first, then roll back if the metadata/backend update fails.
           // This makes the secure store and runtime configuration one logical
           // transaction from the renderer's perspective.
-          applyPersistentSecretUpdates(prepared.updates);
+          await applyPersistentSecretUpdates(prepared.updates);
         }
         const result = await requestBackendJson(
           `${apiBaseUrl}/ai/config${action === 'test' ? '/test' : ''}`,
@@ -1670,40 +1575,12 @@ function setupIpcHandlers() {
         status: Number.isInteger(error?.status) ? error.status : null
       };
     }
-  });
-
-  ipcMain.handle('secure-secret', async (event, action, payload = {}) => {
-    try {
-      if (action === 'status') {
-        return { success: true, ...getSafeStorageStatus() };
-      }
-
-      validateSecretKey(payload.key);
-      if (!isSecureStorageAvailable()) {
-        return { success: false, code: 'ENCRYPTION_UNAVAILABLE', error: '系统安全存储当前不可用' };
-      }
-
-      if (action === 'set') {
-        setStoredSecret(payload.key, payload.value);
-        return { success: true };
-      }
-
-      if (action === 'get' || action === 'has') {
-        // Deliberately expose existence only.  Renderer code must never be
-        // able to retrieve an already stored plaintext credential.
-        return { success: true, exists: hasEncryptedSecret(payload.key) };
-      }
-
-      if (action === 'delete') {
-        const existed = deleteStoredSecret(payload.key);
-        return { success: true, existed };
-      }
-
-      return { success: false, code: 'UNKNOWN_SECRET_ACTION', error: `未知密钥操作: ${action}` };
-    } catch (error) {
-      console.error('[Secrets] IPC error:', error);
-      return { success: false, code: 'SECRET_STORE_ERROR', error: error.message };
-    }
+  }
+  let pendingAIConfig = Promise.resolve();
+  ipcMain.handle('ai-config', (event, action, payload) => {
+    const request = pendingAIConfig.then(() => handleAIConfig(event, action, payload));
+    pendingAIConfig = request.catch(() => {});
+    return request;
   });
 
   ipcMain.handle('wait-backend-ready', async (event, timeoutMs = 60000) => {
@@ -1716,31 +1593,49 @@ function setupIpcHandlers() {
   });
 
   ipcMain.handle('get-runtime-config', () => getRuntimeConfig());
+  ipcMain.handle('automation-config', async (event, clientId, copy = false, format = 'toml') => {
+    if (event.sender !== mainWindow?.webContents || !/^[a-f0-9]{32}$/.test(clientId)) throw new Error('窗口不可用');
+    if (rustPreview) throw new Error('当前预览版本不提供 MCP');
+    const executable = getBackendExecutable();
+    if (!executable) throw new Error('后端服务不可用');
+    const args = [...(sourcePython && !rustNative ? [sourceBackend] : []), '--mcp-stdio', '--client-id', clientId];
+    const userData = app.getPath('userData');
+    let text;
+    if (format === 'json') {
+      text = JSON.stringify({
+        mcpServers: {
+          soundbot: {
+            command: executable,
+            args,
+            env: { SOUNDBOT_USER_DATA_DIR: userData }
+          }
+        }
+      }, null, 2) + '\n';
+    } else if (format === 'claude_code') {
+      const q = value => JSON.stringify(String(value));
+      text = `claude mcp add soundbot -e SOUNDBOT_USER_DATA_DIR=${q(userData)} -- ${q(executable)} ${args.map(q).join(' ')}\n`;
+    } else if (format === 'command') {
+      const q = value => JSON.stringify(String(value));
+      text = `SOUNDBOT_USER_DATA_DIR=${q(userData)} ${q(executable)} ${args.map(q).join(' ')}\n`;
+    } else {
+      text = `[mcp_servers.soundbot]\ncommand = ${JSON.stringify(executable)}\nargs = ${JSON.stringify(args)}\n\n[mcp_servers.soundbot.env]\nSOUNDBOT_USER_DATA_DIR = ${JSON.stringify(userData)}\n`;
+    }
+    if (copy) clipboard.writeText(text);
+    return text;
+  });
+  ipcMain.handle('automation-directory', async event => {
+    if (event.sender !== mainWindow?.webContents) throw new Error('窗口不可用');
+    const choice = await showOwnedOpenDialog(event, { properties: ['openDirectory'] });
+    return choice.canceled ? null : choice.filePaths[0] || null;
+  });
+  ipcMain.handle('open-credit-link', (event, id) => {
+    if (event.sender !== mainWindow?.webContents || typeof id !== 'string' || !Object.hasOwn(creditLinks, id)) return;
+    return shell.openExternal(creditLinks[id]);
+  });
   ipcMain.handle('open-log-directory', async () => {
     const logDir = app.getPath('logs');
     const error = await shell.openPath(logDir);
     return { success: !error, error: error || null, path: logDir };
-  });
-  ipcMain.handle('get-app-path', () => getAppRootDir());
-  ipcMain.handle('check-full-disk-access', async () => {
-    if (process.platform !== 'darwin') {
-      return true;
-    }
-
-    try {
-      fs.readdirSync(app.getPath('documents'));
-      return true;
-    } catch (error) {
-      return false;
-    }
-  });
-  ipcMain.handle('open-privacy-settings', async () => {
-    if (process.platform !== 'darwin') {
-      return { success: false, error: '仅支持 macOS' };
-    }
-
-    await shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles');
-    return { success: true };
   });
 
   function toImportFileInfo(filePath) {
@@ -1752,7 +1647,8 @@ function setupIpcHandlers() {
       name: path.basename(filePath),
       size: stats.size,
       type: extension,
-      lastModified: stats.mtimeMs
+      lastModified: stats.mtimeMs,
+      isDirectory: stats.isDirectory()
     };
   }
 
@@ -1761,10 +1657,11 @@ function setupIpcHandlers() {
       switch (action) {
         case 'select-audio': {
           const result = await showOwnedOpenDialog(event, {
+            title: t('导入文件…'),
             ...payload,
             properties: ['openFile', 'multiSelections'],
             filters: [
-              { name: 'Audio Files', extensions: supportedAudioFilterExtensions }
+              { name: t('音频文件'), extensions: supportedAudioFilterExtensions }
             ]
           });
 
@@ -1786,6 +1683,7 @@ function setupIpcHandlers() {
         }
         case 'select-folder': {
           const result = await showOwnedOpenDialog(event, {
+            title: t('导入文件夹…'),
             ...payload,
             properties: ['openDirectory']
           });
@@ -1802,13 +1700,19 @@ function setupIpcHandlers() {
             folder
           };
         }
-        case 'handle-drop':
+        case 'handle-drop': {
+          const returning = dragDeliveries.get(payload?.deliveryId)?.path;
+          const samePath = file => returning && (process.platform === 'win32'
+            ? path.normalize(file).toLowerCase() === path.normalize(returning).toLowerCase()
+            : path.normalize(file) === path.normalize(returning));
+          const paths = Array.isArray(payload?.paths) ? payload.paths : [];
           return {
             success: true,
-            files: (payload || [])
-              .filter((filePath) => typeof filePath === 'string' && fs.existsSync(filePath))
+            files: paths
+              .filter(file => typeof file === 'string' && !samePath(file) && fs.existsSync(file))
               .map(toImportFileInfo)
           };
+        }
         case 'get-info': {
           if (!payload || !fs.existsSync(payload)) {
             return { success: false, error: '文件不存在' };
@@ -1849,36 +1753,186 @@ function setupIpcHandlers() {
     }
   });
 
-  ipcMain.handle('show-item-in-folder', async (event, filePath) => {
+  ipcMain.handle('restore-daw-directory', (event) => {
+    if (event.sender !== mainWindow?.webContents) throw new Error('窗口不可用');
+    return restoreDawDirectory();
+  });
+
+  ipcMain.handle('choose-daw-directory', async (event) => {
+    if (event.sender !== mainWindow?.webContents) throw new Error('窗口不可用');
+    const result = await showOwnedOpenDialog(event, {
+      title: t('选择 DAW 工程媒体目录'),
+      defaultPath: dawDirectory || undefined,
+      properties: ['openDirectory']
+    });
+    if (result.canceled || !result.filePaths[0]) return null;
+    dawDirectory = await validateDawDirectory(result.filePaths[0]);
+    dragDeliveries.clear();
+    return { directory: dawDirectory, saved: await saveDawDirectory(dawDirectory) };
+  });
+
+  ipcMain.handle('desktop-media', async (event, action, data = {}) => {
+    const handlers = {
+      prepare: () => ['/delivery', { ...data, directory: dawDirectory }],
+      cleanup: () => ['/cleanup', { paths: Array.isArray(data.paths) ? data.paths : [] }],
+      disconnect: () => ['/middleware/disconnect', {}],
+      'refresh-middleware': () => ['/middleware/refresh', {}],
+      select: () => [`/middleware/sources/${encodeURIComponent(data.id)}/select`, {}],
+      writeback: () => ['/middleware/deliver', data],
+      restore: () => [`/wwise/backups/${encodeURIComponent(data.id)}/restore`, {}]
+    };
     try {
-      if (typeof filePath !== 'string' || !filePath || !fs.existsSync(filePath)) {
-        return { success: false, error: 'File does not exist' };
+      if (event.sender !== mainWindow?.webContents) throw new Error('窗口不可用');
+      if (action === 'load-plugin' || action === 'load-plugin-editor') {
+        if (typeof data.id !== 'string' || !/^[a-f0-9]{64}$/.test(data.id)) throw new Error('未知媒体操作');
+        const name = String(data.name || 'VST3').replace(/[\p{C}]/gu, '').slice(0, 200);
+        const approved = await confirmInApp(mainWindow, 'plugin', {
+          message: t('加载插件「{name}」？', { name }),
+          detail: t('插件将在本机执行代码。请只加载你信任的来源提供的插件。'),
+          cancel: t('取消'),
+          confirm: t('加载插件')
+        });
+        if (!approved) return null;
+        if (action === 'load-plugin') return await requestBackendJson(apiBaseUrl + `/effects/plugins/${data.id}/load`, { method: 'POST' });
       }
-      shell.showItemInFolder(filePath);
-      return { success: true };
+      if (action === 'edit-plugin' || action === 'load-plugin-editor') {
+        const candidate = action === 'load-plugin-editor';
+        if (typeof data.id !== 'string' || !(candidate ? /^[a-f0-9]{64}$/ : /^[a-f0-9]{32}$/).test(data.id) ||
+            typeof data.instance !== 'string' || !/^[a-f0-9]{32}$/.test(data.instance)) throw new Error('未知媒体操作');
+        if (quitInProgress) return null;
+        if (pluginEditorSessions.has(data.instance)) return null;
+        pluginEditorSessions.add(data.instance);
+        openPluginEditors++;
+        const contents = event.sender;
+        contents.setBackgroundThrottling(false);
+        try {
+          const owner = process.platform === 'win32'
+            ? { handle: mainWindow.getNativeWindowHandle().readBigUInt64LE().toString(), pid: process.pid }
+            : undefined;
+          return await requestBackendJson(apiBaseUrl + `/effects/plugins/${data.id}/${candidate ? 'load-editor' : 'edit'}`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ state: data.state, values: data.values, instance: data.instance,
+              dark: data.dark === true, owner })
+          });
+        } finally {
+          pluginEditorSessions.delete(data.instance);
+          openPluginEditors--;
+          if (!openPluginEditors && !contents.isDestroyed()) contents.setBackgroundThrottling(true);
+        }
+      }
+      if (action === 'close-plugin-editor') {
+        if (typeof data.instance !== 'string' || !/^[a-f0-9]{32}$/.test(data.instance)) throw new Error('未知媒体操作');
+        const url = apiBaseUrl + `/effects/editors/${data.instance}/close`;
+        const deadline = Date.now() + 2500;
+        while (pluginEditorSessions.has(data.instance)) {
+          const result = await requestBackendJson(url, { method: 'POST', signal: AbortSignal.timeout(2500) });
+          if (result.closed) return result;
+          if (Date.now() >= deadline) throw new Error('VST3 插件响应超时');
+          await new Promise(resolve => setTimeout(resolve, 100));
+        }
+        return null;
+      }
+      if (action === 'focus-plugin-editor') {
+        if (typeof data.instance !== 'string' || !/^[a-f0-9]{32}$/.test(data.instance)) throw new Error('未知媒体操作');
+        return await requestBackendJson(apiBaseUrl + `/effects/editors/${data.instance}/focus`, { method: 'POST' });
+      }
+      if (action === 'connect') {
+        const host = data.host;
+        let selection;
+        if (host === 'audiomesh') {
+          selection = { url: data.url, access_token: data.accessToken };
+        } else if (host === 'wwise') {
+          selection = { url: data.url };
+        } else {
+          if (!Object.hasOwn(middlewareProjects, host)) throw new Error('未知媒体操作');
+          selection = middlewareFolders.get(host);
+          if (!selection || data.pick === true) {
+            const profile = middlewareProjects[host];
+            const project = await showOwnedOpenDialog(event, {
+              title: t('选择 {host} 工程', { host: profile.name }),
+              properties: ['openFile'], filters: [{ name: profile.name, extensions: [profile.extension] }]
+            });
+            if (project.canceled || !project.filePaths[0]) return null;
+            const projectPath = fs.realpathSync(project.filePaths[0]);
+            const folder = path.join(path.dirname(projectPath), profile.folder);
+            const source = await showOwnedOpenDialog(event, {
+              title: t('选择工程素材目录'),
+              defaultPath: fs.statSync(folder, { throwIfNoEntry: false })?.isDirectory() ? folder : path.dirname(projectPath),
+              properties: ['openDirectory']
+            });
+            if (source.canceled || !source.filePaths[0]) return null;
+            selection = { project_path: projectPath, source_directory: fs.realpathSync(source.filePaths[0]) };
+          }
+        }
+        const result = await requestBackendJson(apiBaseUrl + '/middleware/connect', {
+          method: 'POST', headers: { 'Content-Type': 'application/json', 'X-SoundBot-IPC': desktopToken },
+          body: JSON.stringify({ host, ...selection })
+        });
+        if (Object.hasOwn(middlewareProjects, host)) middlewareFolders.set(host, selection);
+        return result;
+      }
+      if (!Object.hasOwn(handlers, action)) throw new Error('未知媒体操作');
+      if (action === 'prepare' && !dawDirectory) throw new Error('请先选择 DAW 媒体目录');
+      const [route, body] = handlers[action]();
+      const result = await requestBackendJson(apiBaseUrl + route, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-SoundBot-IPC': desktopToken },
+        body: JSON.stringify(body)
+      });
+      if (action !== 'prepare') return result;
+      if (body.directory !== dawDirectory) throw new Error('DAW 目录已更换，请重新准备拖出');
+      const id = randomUUID();
+      if (dragDeliveries.size >= 64) dragDeliveries.delete(dragDeliveries.keys().next().value);
+      const stat = fs.lstatSync(result.path);
+      if (!stat.isFile()) throw new Error('成品文件不可用');
+      dragDeliveries.set(id, { path: result.path, size: stat.size, modified: stat.mtimeMs });
+      return { id, name: result.name };
     } catch (error) {
-      return { success: false, error: error.message };
+      return toBackendError(error, { action });
     }
   });
 
-  // 拖拽文件
-  ipcMain.handle('start-drag', async (event, filePath) => {
+  ipcMain.on('start-drag', (event, deliveryId) => {
+    if (event.sender !== mainWindow?.webContents) return;
     try {
-      if (!filePath || !fs.existsSync(filePath)) {
-        return { success: false, error: '文件不存在' };
+      const delivery = dragDeliveries.get(deliveryId);
+      const file = delivery?.path;
+      const stat = file && fs.lstatSync(file, { throwIfNoEntry: false });
+      if (!stat?.isFile() || stat.size !== delivery.size || stat.mtimeMs !== delivery.modified) {
+        throw new Error('成品已移动或改变，请重新准备拖出');
       }
-
-      const iconPath = path.join(__dirname, 'assets', 'audio-icon.png');
-      const finalIconPath = fs.existsSync(iconPath) ? iconPath : undefined;
-
-      mainWindow.webContents.startDrag({
-        file: filePath,
-        icon: finalIconPath
-      });
-
-      return { success: true };
+      if (!dragIcon) {
+        const capsule = nativeImage.createFromPath(path.join(__dirname, 'assets', 'audio-icon.png'));
+        const image = nativeImage.createEmpty();
+        for (const scaleFactor of [1, 2, 3]) {
+          const width = 20 * scaleFactor;
+          image.addRepresentation({ scaleFactor, buffer: capsule.resize({ width, quality: 'best' }).toPNG() });
+        }
+        dragIcon = image;
+      }
+      event.sender.startDrag({ file, icon: dragIcon });
     } catch (error) {
-      return { success: false, error: error.message };
+      event.sender.send('delivery-error', error.message);
+    }
+  });
+
+  ipcMain.on('editing-dirty', (event, dirty) => {
+    if (event.sender === mainWindow?.webContents) mainWindow.hasUnsavedMiddlewareEdits = dirty === true;
+  });
+  ipcMain.on('interface-language', (event, language) => {
+    if (event.sender !== mainWindow?.webContents) return;
+    const next = locale.normalize(language);
+    if (!next) return;
+    if (savedInterfaceLocale !== next) saveInterfaceLocale(next);
+    if (interfaceLocale.locale !== next) {
+      interfaceLocale = locale.create(next);
+      createMenu();
+    }
+  });
+
+  ipcMain.handle('reveal-file', (_event, file) => {
+    if (typeof file === 'string' && path.isAbsolute(file) && fs.existsSync(file)) {
+      shell.showItemInFolder(file);
     }
   });
 
@@ -1888,7 +1942,6 @@ function setupIpcHandlers() {
 
 // 创建启动窗口（显示加载状态）
 let splashWindow = null;
-let splashLoaded = false;
 
 function createSplashWindow() {
   splashWindow = new BrowserWindow({
@@ -1902,11 +1955,12 @@ function createSplashWindow() {
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
-      sandbox: true
+      sandbox: true,
+      devTools: false
     }
   });
 
-  splashWindow.loadFile(path.join(__dirname, 'splash.html'));
+  splashWindow.loadFile(path.join(__dirname, 'splash.html'), { query: { locale: interfaceLocale.locale } });
   splashWindow.webContents.on('will-navigate', (event, targetUrl) => {
     if (targetUrl.startsWith('soundbot-action://open-logs')) {
       event.preventDefault();
@@ -1916,18 +1970,14 @@ function createSplashWindow() {
     }
   });
   splashWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  splashLoaded = false;
   splashWindow.webContents.once('did-finish-load', () => {
-    // isLoading() can still be true here, which would drop a failure reported
-    // before the page finished loading and leave the splash "starting" forever.
-    splashLoaded = true;
     applySplashState();
   });
   return splashWindow;
 }
 
 function applySplashState() {
-  if (!splashWindow || splashWindow.isDestroyed() || !splashLoaded) return;
+  if (!splashWindow || splashWindow.isDestroyed() || splashWindow.webContents.isLoading()) return;
   const payload = JSON.stringify(pendingSplashState);
   splashWindow.webContents.executeJavaScript(
     `window.setSoundBotSplashStatus(${payload})`
@@ -1954,26 +2004,30 @@ function closeSplashWindow() {
 
 app.whenReady().then(async () => {
   initializeMainLogging();
+  loadInterfaceLocale();
+  session.defaultSession.setPermissionCheckHandler(() => false);
+  session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
   registerAudioProtocol();
+  if (!app.isPackaged && app.dock) app.dock.setIcon(path.join(__dirname, 'build', 'icon.png'));
 
   // 创建启动窗口
   createSplashWindow();
   
   // 先启动后端
-  updateSplashStatus('正在启动后端服务...', '检查模型文件');
+  updateSplashStatus(t('正在启动后端服务…'), t('打开本地音效库'));
   const result = await ensureBackendStarted();
   
   if (!result.success) {
     console.error('[App] Backend startup failed:', result.error);
     updateSplashStatus(
-      '启动失败',
-      `${result.error || '未知错误'} · 请重新安装或查看应用日志`,
+      t('启动失败'),
+      t('{reason} · 请重新安装或查看应用日志', { reason: t(locale.has(result.error) ? result.error : '未知错误', result.errorArgs) }),
       true
     );
     return;
   }
   
-  updateSplashStatus('服务已就绪', '正在加载界面...');
+  updateSplashStatus(t('服务已就绪'), t('正在加载界面...'));
   
   // 后端启动成功后再创建主窗口
   createWindow();
@@ -1982,13 +2036,13 @@ app.whenReady().then(async () => {
   mainWindow.once('ready-to-show', () => {
     if (rendererPreloadFailure || !rendererBridgeReady) {
       const reason = rendererPreloadFailure
-        ? '桌面桥接组件加载失败'
-        : '桌面桥接组件未完成初始化';
+        ? t('桌面桥接组件加载失败')
+        : t('桌面桥接组件未完成初始化');
       console.error('[Renderer] Bridge startup assertion failed:', {
         rendererBridgeReady,
         rendererPreloadFailure
       });
-      updateSplashStatus('界面加载失败', `${reason} · 请重新安装应用`, true);
+      updateSplashStatus(t('界面加载失败'), t('{reason} · 请重新安装应用', { reason }), true);
       mainWindow.destroy();
       return;
     }
@@ -1998,9 +2052,6 @@ app.whenReady().then(async () => {
     // 通知前端后端已就绪
     mainWindow.webContents.send('backend-ready', { success: true });
     
-    if (process.argv.includes('--dev')) {
-      mainWindow.webContents.openDevTools();
-    }
   });
 });
 
@@ -2021,12 +2072,28 @@ app.on('activate', () => {
 });
 
 app.on('before-quit', async (event) => {
-  if (storageChanging) { event.preventDefault(); return; }
+  if (mainWindow?.hasUnsavedMiddlewareEdits && !quitInProgress) {
+    event.preventDefault();
+    mainWindow.close();
+    return;
+  }
   if (quitInProgress) {
     return;
   }
   event.preventDefault();
   quitInProgress = true;
+  if (openPluginEditors && backendProcess) {
+    try {
+      await requestBackendJson(apiBaseUrl + '/effects/editors/close', {
+        method: 'POST', signal: AbortSignal.timeout(1500)
+      });
+      // Let editor workers close before Windows terminates the backend process.
+      const deadline = Date.now() + 1200;
+      while (openPluginEditors && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 80));
+    } catch (error) {
+      console.warn('[Backend] Could not close VST3 editors:', error.message);
+    }
+  }
   await stopBackend();
   app.exit(0);
 });

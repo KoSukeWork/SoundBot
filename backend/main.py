@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 # SoundBot - AI 音效管理器
-# Copyright (C) 2026 Nagisa_Huckrick (胡杨)
+# Copyright (C) 2026 Huckrick and SoundBot contributors
 #
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -17,21 +17,19 @@
 
 """FastAPI 后端服务，用于音效管理器的 AI 语义搜索功能。"""
 
-# The frozen executable and source desktop share the same offline storage CLI.
-# Dispatch before importing models, logging or creating database singletons.
-import sys
-if __name__ == '__main__':
-    import multiprocessing
-    multiprocessing.freeze_support()
-if __name__ == '__main__' and '--storage-tool' in sys.argv:
-    from core.data_migration import cli as storage_cli
-    raise SystemExit(storage_cli(sys.argv[sys.argv.index('--storage-tool') + 1:]))
-if __name__ == '__main__' and sys.argv[1:] == ['--mcp']:
-    # Only the MCP transport may write to stdout. Skip the desktop runtime,
-    # including its storage lock, model loading and index recovery.
-    from soundbot_mcp import create_server
-    create_server().run(transport="stdio")
-    raise SystemExit(0)
+if __name__ == "__main__":
+    import sys
+
+    if sys.argv[1:2] == ["--mcp-stdio"]:
+        from core.automation_mcp import main as mcp_main
+
+        raise SystemExit(mcp_main(sys.argv[2:]))
+    if sys.argv[1:2] == ["--vst-worker"]:
+        from core.vst import worker_entry
+
+        raise SystemExit(worker_entry(sys.argv[2:]))
+    if sys.executable.rsplit("/", 1)[-1] == "soundbot-vst-worker":
+        raise SystemExit(2)
 
 import os
 import re
@@ -40,8 +38,10 @@ import asyncio
 import json
 import math
 import functools
+import hmac
+import threading
 from pathlib import Path
-from typing import Optional, List, Dict, Any, Mapping, Sequence
+from typing import Optional, List, Dict, Any
 from contextlib import asynccontextmanager
 from concurrent.futures import ThreadPoolExecutor
 
@@ -76,33 +76,23 @@ def validate_path(path: str, allow_absolute: bool = True) -> bool:
     
     return True
 
-from fastapi import FastAPI, HTTPException, Query, Path as PathParam, BackgroundTasks, WebSocket, WebSocketDisconnect, Body, Request
+from fastapi import FastAPI, HTTPException, Query, Path as PathParam, BackgroundTasks, WebSocket, WebSocketDisconnect, Body
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, StreamingResponse, Response, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import uvicorn
 
 import config
 from models import schemas
-from core.mcp_service import MCPService, MCPSettings
-from core.indexer import (
-    get_indexer,
-    AudioIndexer,
-    reset_all_indexers,
-    reset_chroma_client,
-)
-from core.searcher import get_searcher, AudioSearcher, reset_searcher
-from core.embedder import get_embedder, reset_embedder, is_embedder_available, is_embedder_loaded
+from core import catalog, rust_worker
+from core.media_api import router as media_router
 from core.database import (
     get_db_manager,
     reset_db_manager,
     AudioFileRecord,
     is_safe_project_id,
-    canonicalize_path,
-    canonical_path_is_within,
 )
-from core.folder_tree import build_folder_tree
 from core.websocket_manager import (
     get_ws_manager,
     reset_ws_manager,
@@ -111,120 +101,26 @@ from utils.logger import logger
 
 # 线程池用于 CPU 密集型任务
 _executor = ThreadPoolExecutor(max_workers=4)
-_model_executor = ThreadPoolExecutor(max_workers=1)
+_thumbnail_executor = ThreadPoolExecutor(max_workers=2)
+_artwork_executor = ThreadPoolExecutor(max_workers=2)
+_waveform_requests: dict[tuple, asyncio.Task] = {}
 _project_index_locks: Dict[str, asyncio.Lock] = {}
 _projects_deleting: set[str] = set()
-_automatic_index_tasks: Dict[str, Dict[str, Any]] = {}
-_shutting_down = False
-_storage_shutdown = False
-_startup_paused = os.environ.get('SOUNDBOT_START_PAUSED') == '1'
-_active_requests = 0
-_worker_futures = set()
-_uvicorn_server = None
 
 
 async def _run_audio_work(function, *args, **kwargs):
-    future = _executor.submit(functools.partial(function, *args, **kwargs))
-    _worker_futures.add(future)
-    future.add_done_callback(_worker_futures.discard)
-    return await asyncio.wrap_future(future)
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(
+        _executor, functools.partial(function, *args, **kwargs)
+    )
 
 
-async def _run_model_work(function, *args, **kwargs):
-    future = _model_executor.submit(functools.partial(function, *args, **kwargs))
-    _worker_futures.add(future)
-    future.add_done_callback(_worker_futures.discard)
-    return await asyncio.wrap_future(future)
+async def _run_thumbnail_work(function, *args):
+    return await asyncio.get_running_loop().run_in_executor(_thumbnail_executor, function, *args)
 
 
 def _get_project_index_lock(project_id: str) -> asyncio.Lock:
     return _project_index_locks.setdefault(str(project_id), asyncio.Lock())
-
-
-async def _prepare_import_candidate(
-    file_path: str,
-    project_id: str,
-    scanner: Any,
-    audio_service: Any,
-    *,
-    import_root: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Persist path/stat identity before any decoder or model work begins."""
-    absolute = Path(file_path).resolve()
-    existing = get_db_manager().get_file(str(absolute), project_id)
-    stat = await _run_audio_work(absolute.stat)
-    source = await _run_audio_work(audio_service.fingerprint, str(absolute))
-    parsed_name, name_tokens, name_description = scanner._parse_filename(absolute.name)
-    folder_path = ""
-    if import_root:
-        try:
-            relative = absolute.parent.relative_to(Path(import_root).resolve())
-            folder_path = "" if str(relative) == "." else str(relative)
-        except ValueError:
-            folder_path = ""
-
-    from core.scanner import AudioFile as ScannedAudioFile
-
-    placeholder = ScannedAudioFile(
-        path=str(absolute),
-        filename=absolute.name,
-        duration=0.0,
-        sample_rate=0,
-        channels=0,
-        format=absolute.suffix.lower().lstrip("."),
-        size=stat.st_size,
-        folder_path=folder_path,
-        parsed_name=parsed_name,
-        name_tokens=name_tokens,
-        name_description=name_description,
-        metadata_tags={},
-    )
-    record = AudioFileRecord(
-        path=str(absolute),
-        filename=absolute.name,
-        file_size=stat.st_size,
-        tags="[]",
-        source_fingerprint=source.source_key,
-        waveform_version=int(source.waveform_version),
-    )
-    file_uuid = await _run_audio_work(
-        get_db_manager().upsert_file, record, project_id
-    )
-    return {
-        "audio_file": placeholder,
-        "file_uuid": file_uuid,
-        "source": source,
-        "existing": existing,
-    }
-
-
-async def _record_probe_failure(
-    project_id: str,
-    candidate: Dict[str, Any],
-    *,
-    message: str = "PyAV could not decode this supported file",
-    folder_context: Optional[Sequence[Mapping[str, Any]]] = None,
-) -> None:
-    db_manager = get_db_manager()
-    file_uuid = candidate["file_uuid"]
-    source_key = candidate["source"].source_key
-    for kind in ("waveform", "audio_vector"):
-        db_manager.set_artifact_state(
-            project_id,
-            file_uuid,
-            kind,
-            "failed",
-            source_fingerprint=source_key,
-            error_code="audio_probe_failed",
-            error_message=message,
-        )
-    await _index_text_metadata_artifact(
-        project_id,
-        file_uuid,
-        candidate["audio_file"],
-        tags=(candidate["existing"].tags if candidate["existing"] else "[]"),
-        folder_context=folder_context,
-    )
 
 
 class SoundBotAPIError(Exception):
@@ -249,226 +145,73 @@ class SoundBotAPIError(Exception):
         }
 
 
-def cleanup_old_clips(max_keep=100):
-    """
-    清理多余的临时文件，只保留最新的max_keep个
-    
-    注意：此功能已禁用，临时文件由用户自行管理
-    保留函数是为了向后兼容，但不再执行实际清理操作
-    """
-    # 临时文件由用户自行管理，不再自动清理
-    logger.info("临时文件自动清理已禁用，由用户自行管理")
-    return
-
-
-@asynccontextmanager
-async def _application_lifespan(app: FastAPI):
-    """应用生命周期管理"""
-    global _shutting_down
-    _shutting_down = False
-    logger.info(f"SoundBot API 启动中...")
-    logger.info(f"设备: {config.get_device()}")
-    logger.info(f"数据库路径: {config.get_db_path()}")
-
-    # 环境检查：记录路径信息，模型缺失时提前打印明确错误
-    try:
-        from bootstrap import check_environment
-        env_result = check_environment()
-        logger.info(f"[Bootstrap] 路径检查: {env_result['paths']}")
-        if not env_result['ok']:
-            for err in env_result['errors']:
-                logger.error(f"[Bootstrap] {err['type']}: {err['message']}")
-                logger.error(f"[Bootstrap] 解决方案: {err['solution']}")
-    except Exception as _e:
-        logger.debug(f"[Bootstrap] 环境检查跳过: {_e}")
-
-    # 初始化 SQLite 数据库
-    db_manager = get_db_manager()
-    file_count = db_manager.get_file_count()
-    logger.info(f"SQLite 数据库已加载，当前文件数: {file_count}")
-
-    # 使用动态获取的临时文件目录
-    temp_dir = Path(config.get_temp_clip_dir())
-    temp_dir.mkdir(parents=True, exist_ok=True)
-    logger.info(f"临时文件目录: {temp_dir}")
-
-    logger.info("临时文件由用户自行管理，不执行自动清理")
-
-    # Internal indexing spools are separate from user-managed clips.
-    from core.audio_service import get_audio_service
-    from core.index_audio import cleanup_stale_spools
-    await _run_audio_work(cleanup_stale_spools, get_audio_service().waveform_work_dir)
-
-    # 启动模型预加载（后台异步）。完成事件会自动修复所有工程中
-    # 因模型缺失而保持 pending/failed/stale 的双索引 artifact。
-    from core.model_preloader import (
-        get_preloader,
-        preload_models_on_startup,
-        reset_preloader,
-    )
-    preloader = get_preloader()
-    event_loop = asyncio.get_running_loop()
-
-    def on_model_progress(stage: str, _progress: float) -> None:
-        if stage == "complete" and not _shutting_down:
-            event_loop.call_soon_threadsafe(_schedule_model_ready_reconcile)
-        elif stage == "error" and not _shutting_down:
-            event_loop.call_soon_threadsafe(_schedule_waveform_reconcile)
-
-    preloader.add_progress_callback(on_model_progress)
-    await preload_models_on_startup()
-    if not config.ENABLE_MODEL_PRELOAD:
-        _schedule_waveform_reconcile()
-
-    yield
-
-    _shutting_down = True
-    logger.info("SoundBot API 关闭中...")
-    logger.info("临时文件由用户自行管理，不执行自动清理")
-    preloader.remove_progress_callback(on_model_progress)
-    for entry in list(_automatic_index_tasks.values()):
-        get_db_manager().update_job(entry["job_id"], cancel_requested=1)
-    if _automatic_index_tasks:
-        await asyncio.gather(
-            *(entry["task"] for entry in list(_automatic_index_tasks.values())),
-            return_exceptions=True,
-        )
-    await preloader.close()
-    reset_preloader()
-    reset_embedder()
-    from core.search_engine import reset_optimized_searcher
-    from core.ai_chat_service import reset_ai_chat_service
-
-    reset_optimized_searcher()
-    reset_ai_chat_service()
-    reset_all_indexers()
-    reset_searcher()
-    reset_chroma_client()
-    reset_db_manager()
-    reset_ws_manager()
-    logger.info("全局单例状态已清理")
-
-
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    from core.storage_paths import storage_locks
-    from core.data_migration import PENDING, MOVED, atomic_bytes
-    user, data = config.get_user_data_dir(), config.get_data_dir()
-    with storage_locks(user, data):
-        if (user / PENDING).exists():
-            raise RuntimeError('Interrupted data migration; run move_data_dir.py --recover offline')
-        if (data / MOVED).exists():
-            raise RuntimeError('This data directory was migrated; use its new location')
-        async with _application_lifespan(app):
-            # Electron and the backend can both choose a different free port.
-            # The userData lock gives this process sole ownership of the hint.
-            hint = user / "backend.port"
-            if _uvicorn_server is not None:
-                try:
-                    atomic_bytes(hint, str(_uvicorn_server.config.port).encode("ascii"))
-                except OSError as exc:
-                    logger.warning(f"无法记录后端端口: {exc}")
-            port = _uvicorn_server.config.port if _uvicorn_server is not None else config.PORT
-            app.state.mcp = MCPService(port)
-            try:
-                if not _startup_paused:
-                    await app.state.mcp.start()
-                yield
-            finally:
-                await app.state.mcp.stop()
-                if _uvicorn_server is not None:
-                    try:
-                        hint.unlink(missing_ok=True)
-                    except OSError as exc:
-                        logger.warning(f"无法清除后端端口记录: {exc}")
+    app.state.catalog_slots = asyncio.Semaphore(2)
+    database = await asyncio.to_thread(get_db_manager)
+    app.state.rust_worker = await asyncio.to_thread(rust_worker.verify, database)
+    from core.delivery import initialize, recover_managed_files
+
+    with get_db_manager().get_cursor() as cur:
+        initialize(cur)
+    await asyncio.to_thread(recover_managed_files)
+    from core.automation import get_service
+    await asyncio.to_thread(get_service().cleanup)
+    threading.Thread(target=catalog.warm_search, name="soundbot-search-warmup", daemon=True).start()
+    try:
+        yield
+    finally:
+        app.state.rust_worker = None
+        from core.ai_chat_service import reset_ai_chat_service
+        from core.middleware import disconnect
+
+        await disconnect()
+        from core.automation import close_service
+        await asyncio.to_thread(close_service)
+        reset_ai_chat_service()
+        reset_db_manager()
+        reset_ws_manager()
 
 
 # 创建 FastAPI 应用
 app = FastAPI(
     title="SoundBot API",
-    description="AI 音效管理器的语义搜索后端",
+    description="SoundBot local audio library and editing backend",
     version=config.APP_VERSION,
     lifespan=lifespan
 )
 
-
-@app.middleware('http')
-async def storage_request_gate(request: Request, call_next):
-    global _active_requests
-    control = request.url.path.startswith('/api/v1/system/') or request.url.path in ('/api/v1/health', '/api/health')
-    if not control and (_storage_shutdown or _startup_paused):
-        return JSONResponse(status_code=503, content={'detail': 'Data directory switch in progress'})
-    if not control:
-        _active_requests += 1
-    try:
-        return await call_next(request)
-    finally:
-        if not control:
-            _active_requests -= 1
+app.include_router(media_router)
+from core.automation_api import router as automation_router, admin as automation_admin, INSTANCE_ID, INSTANCE_SECRET
+from core.automation import AutomationError
+app.include_router(automation_router)
+app.include_router(automation_admin)
 
 
-def _storage_activity():
-    with get_db_manager().get_cursor() as cursor:
-        jobs = cursor.execute("SELECT COUNT(*) FROM jobs WHERE state IN ('pending','running')").fetchone()[0]
-    tasks = sum(not entry['task'].done() for entry in list(_automatic_index_tasks.values()))
-    return {'jobs': jobs, 'tasks': tasks, 'requests': _active_requests, 'workers': len(_worker_futures)}
+def _has_desktop_access(connection) -> bool:
+    if os.getenv("SOUNDBOT_REQUIRE_DESKTOP_TOKEN") != "1":
+        return True
+    expected = os.getenv("SOUNDBOT_IPC_TOKEN", "")
+    supplied = connection.headers.get("x-soundbot-ipc", "")
+    return bool(expected) and hmac.compare_digest(expected.encode(), supplied.encode())
 
 
-def _check_control_token(request):
-    import secrets
-    expected = os.environ.get('SOUNDBOT_CONTROL_TOKEN', '')
-    if not expected or not secrets.compare_digest(request.headers.get('X-SoundBot-Control', ''), expected):
-        raise HTTPException(status_code=403, detail='Desktop control token required')
+@app.middleware("http")
+async def authorize_desktop_request(request, call_next):
+    if (request.method != "OPTIONS"
+        and (request.method, request.url.path) != ("GET", "/api/v1/health")
+        and not (request.url.path.startswith("/api/v1/automation/")
+                 and not request.url.path.startswith("/api/v1/automation/admin"))
+        and not _has_desktop_access(request)):
+        return JSONResponse(status_code=403, content={
+            "code": "desktop_required", "message": "此请求需要从 SoundBot 桌面发起"
+        })
+    return await call_next(request)
 
 
-@app.get('/api/v1/system/storage-status')
-async def storage_status():
-    activity = _storage_activity()
-    return dict(activity, busy=any(activity.values()), data_dir=str(config.get_data_dir()))
-
-
-@app.post('/api/v1/system/shutdown')
-async def storage_shutdown(request: Request, background_tasks: BackgroundTasks):
-    global _storage_shutdown, _shutting_down
-    _check_control_token(request)
-    activity = _storage_activity()
-    if any(activity.values()):
-        raise HTTPException(status_code=409, detail='请先暂停所有工程的导入/索引任务，等待操作结束后再更改数据目录。')
-    if _uvicorn_server is None:
-        raise HTTPException(status_code=503, detail='This backend does not support desktop shutdown')
-    # No await between idle check and gate: no new request or model-ready job
-    # can enter on this event loop after the check.
-    _storage_shutdown = _shutting_down = True
-    background_tasks.add_task(setattr, _uvicorn_server, 'should_exit', True)
-    return {'accepted': True}
-
-
-@app.post('/api/v1/system/resume')
-async def storage_resume(request: Request):
-    global _startup_paused
-    _check_control_token(request)
-    if _startup_paused:
-        await request.app.state.mcp.start()
-    _startup_paused = False
-    _schedule_waveform_reconcile()
-    if is_embedder_available():
-        _schedule_model_ready_reconcile()
-    return {'resumed': True}
-
-
-@app.post('/api/v1/system/mcp')
-async def desktop_mcp(request: Request, settings: MCPSettings | None = None):
-    _check_control_token(request)
-    if _storage_shutdown or _startup_paused:
-        raise HTTPException(status_code=503, detail="Data directory switch in progress")
-    service = request.app.state.mcp
-    if settings is None:
-        return service.status()
-    try:
-        return await service.configure(settings)
-    except OSError as exc:
-        logger.warning(f"MCP 设置失败: {exc}")
-        raise HTTPException(status_code=409, detail="无法保存 MCP 设置，请检查端口占用和目录权限") from exc
+@app.exception_handler(AutomationError)
+async def automation_error_handler(_request, exc):
+    return JSONResponse(status_code=exc.status, content=exc.payload)
 
 
 @app.exception_handler(SoundBotAPIError)
@@ -538,6 +281,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization"],
+    expose_headers=["X-SoundBot-Artwork", "X-SoundBot-PCM"],
 )
 
 
@@ -559,7 +303,9 @@ async def websocket_scan_progress(websocket: WebSocket, client_id: str):
     - scan_complete: {"type": "scan_complete", "task_id": "xxx", "data": {...}}
     - scan_error: {"type": "scan_error", "task_id": "xxx", "data": {...}}
     """
-    logger.info(f"[WS] WebSocket 连接尝试: client_id={client_id}, origin={websocket.headers.get('origin')}")
+    if not _has_desktop_access(websocket):
+        await websocket.close(code=1008)
+        return
     ws_manager = get_ws_manager()
     await ws_manager.connect(websocket, client_id)
     logger.info(f"[WS] WebSocket 连接成功: client_id={client_id}")
@@ -590,7 +336,7 @@ async def websocket_scan_progress(websocket: WebSocket, client_id: str):
 
 # ==================== 健康检查 ====================
 
-@app.get("/api/v1/health", response_model=schemas.HealthResponse)
+@app.get("/api/v1/health", response_model=schemas.HealthResponse, response_model_exclude_none=True)
 async def health_check():
     """
     健康检查接口
@@ -604,9 +350,10 @@ async def health_check():
     return schemas.HealthResponse(
         status="healthy" if audio_decoder_available else "degraded",
         version=config.APP_VERSION,
-        device=config.get_device(),
-        model_loaded=is_embedder_loaded(),
+        device="cpu",
+        model_loaded=False,
         audio_decoder_available=audio_decoder_available,
+        rust_worker=getattr(app.state, "rust_worker", None),
     )
 
 
@@ -628,7 +375,7 @@ async def get_runtime_capabilities():
         version=config.APP_VERSION,
         audio_decoder=schemas.AudioDecoderCapability(**audio_runtime),
         semantic_search=schemas.SemanticSearchCapability(
-            available=is_embedder_loaded()
+            available=False
         ),
         supported_audio_extensions=sorted(config.AUDIO_FORMAT_CAPABILITIES),
     )
@@ -636,26 +383,9 @@ async def get_runtime_capabilities():
 
 @app.get("/api/v1/model/status")
 async def get_model_status():
-    """
-    获取 AI 模型加载状态
+    return {"status": "success", "model_status": {"status": "disabled"},
+            "embedder_available": False}
 
-    返回模型是否已预加载到内存，以及加载进度
-    """
-    from core.model_preloader import get_preloader
-    preloader = get_preloader()
-    # Polling this endpoint is also the recovery signal after the desktop app
-    # installs/replaces a previously missing local model package. Unchanged
-    # corrupt packages are not retried on every poll.
-    preloader.retry_if_source_changed()
-
-    return {
-        "status": "success",
-        "model_status": preloader.get_status(),
-        "embedder_available": preloader.get_embedder() is not None
-    }
-
-
-# ==================== 扫描与索引 ====================
 
 @app.post("/api/v1/scan", deprecated=True)
 async def scan_and_index(request: schemas.ScanRequest):
@@ -717,1001 +447,362 @@ async def scan_only(request: schemas.ScanRequest):
 
 # ==================== 异步导入（带进度推送） ====================
 
-async def _start_folder_import(
-    project_id: str,
-    folder_path: str,
-    recursive: bool,
-    client_id: str,
-    background_tasks: BackgroundTasks,
-) -> Dict[str, Any]:
-    """Validate and enqueue one immutable project-scoped folder import."""
-    db_manager = get_db_manager()
-    if not is_safe_project_id(project_id) or not db_manager.get_project(project_id):
-        raise SoundBotAPIError("project_not_found", "工程不存在", status_code=404)
+def _require_library(project_id):
     if project_id in _projects_deleting:
-        raise SoundBotAPIError("project_deleting", "工程正在删除", status_code=409)
+        raise SoundBotAPIError("project_deleting", "音效库正在移除", status_code=409)
+    db = get_db_manager()
+    if not is_safe_project_id(project_id) or not db.get_project(project_id):
+        raise SoundBotAPIError("project_not_found", "音效库不存在", status_code=404)
+    return db
 
-    # 验证路径安全性，防止路径遍历攻击
+
+async def _run_catalog_job(job_id, project_id, client_id="default"):
+    async with _get_project_index_lock(project_id):
+        async with app.state.catalog_slots:
+            await asyncio.to_thread(catalog.run_import, get_db_manager(), job_id)
+    job = await asyncio.to_thread(catalog.import_status, get_db_manager(), job_id)
+    if job and job["state"] == "completed":
+        await get_ws_manager().send_scan_complete(
+            client_id, job_id, job["processed"], job["imported"], job["unchanged"]
+        )
+
+
+async def _start_folder_import(project_id, folder_path, recursive, client_id, background_tasks):
+    db = await asyncio.to_thread(_require_library, project_id)
     if not validate_path(folder_path):
-        raise HTTPException(status_code=400, detail="路径包含非法字符")
-
+        raise SoundBotAPIError("invalid_folder", "无效的来源目录")
     folder = Path(folder_path).expanduser()
-
-    if not folder.exists() or not folder.is_dir():
-        raise HTTPException(status_code=400, detail="无效的文件夹路径")
-    folder = folder.resolve(strict=True)
-
-    task_id = db_manager.create_job(project_id, "folder_import")
-    ws_manager = get_ws_manager()
-    ws_manager.register_task(task_id, client_id)
-
-    # 后台执行扫描
-    background_tasks.add_task(
-        _scan_and_import_task,
-        task_id=task_id,
-        folder_path=str(folder),
-        recursive=recursive,
-        client_id=client_id,
-        project_id=project_id,
+    if not folder.is_absolute() or not folder.is_dir():
+        raise SoundBotAPIError("invalid_folder", "来源目录不可用")
+    job_id = await asyncio.to_thread(
+        catalog.create_import, db, project_id, root=str(folder.resolve()), recursive=recursive
     )
-
-    return {
-        "task_id": task_id,
-        "job_id": task_id,
-        "project_id": project_id,
-        "state": "pending",
-        "message": "扫描任务已启动",
-    }
+    background_tasks.add_task(_run_catalog_job, job_id, project_id, client_id)
+    return {"task_id": job_id, "job_id": job_id, "project_id": project_id, "state": "pending"}
 
 
 @app.post("/api/v1/import/async", deprecated=True)
-async def import_folder_async(
-    request: schemas.ScanRequest,
-    background_tasks: BackgroundTasks,
-    client_id: str = Query(default="default"),
-):
-    """Compatibility adapter; new callers use the project-explicit route."""
-    project_id = getattr(config, "CURRENT_PROJECT_ID", "default") or "default"
-    return await _start_folder_import(
-        project_id,
-        request.folder_path,
-        request.recursive,
-        client_id,
-        background_tasks,
-    )
+async def import_folder_async(request: schemas.ScanRequest, background_tasks: BackgroundTasks,
+                              client_id: str = "default"):
+    return await _start_folder_import(config.CURRENT_PROJECT_ID, request.folder_path,
+                                      request.recursive, client_id, background_tasks)
 
 
 @app.post("/api/v1/import/files", deprecated=True)
-async def import_selected_files(
-    request: schemas.ImportFilesRequest,
-    background_tasks: BackgroundTasks,
-):
-    """Persist and index files selected by Electron without copying bytes over IPC."""
-    from core.audio_service import get_audio_service
-
-    db_manager = get_db_manager()
-    project_id = request.project_id or getattr(config, 'CURRENT_PROJECT_ID', 'default')
-    if not is_safe_project_id(project_id) or not db_manager.get_project(project_id):
-        raise SoundBotAPIError("project_not_found", "工程不存在", status_code=404)
-    if project_id in _projects_deleting:
-        raise SoundBotAPIError("project_deleting", "工程正在删除", status_code=409)
-    audio_service = get_audio_service()
-    accepted: List[str] = []
-    rejected: List[Dict[str, str]] = []
-    for raw_path in request.file_paths:
-        path = Path(raw_path)
-        if not path.is_file():
-            rejected.append({"path": raw_path, "reason": "not_found"})
-        elif not audio_service.is_supported(path):
-            rejected.append({"path": raw_path, "reason": "unsupported_format"})
+async def import_selected_files(request: schemas.ImportFilesRequest, background_tasks: BackgroundTasks):
+    project_id = request.project_id or config.CURRENT_PROJECT_ID
+    db = await asyncio.to_thread(_require_library, project_id)
+    accepted, rejected = [], []
+    for value in dict.fromkeys(request.file_paths):
+        candidate = Path(value)
+        if not validate_path(value) or not candidate.is_absolute():
+            rejected.append({"path": value, "reason": "invalid_path"})
+        elif candidate.suffix.lower() not in config.AUDIO_FORMAT_CAPABILITIES:
+            rejected.append({"path": value, "reason": "unsupported_format"})
         else:
-            accepted.append(str(path.resolve()))
+            accepted.append(value)
     if not accepted:
-        raise SoundBotAPIError(
-            "no_importable_files",
-            "没有可导入的音频文件",
-            details={"rejected": rejected},
-        )
-    job_id = db_manager.create_job(project_id, "file_import", len(accepted))
-    client_id = request.client_id or "default"
-    get_ws_manager().register_task(job_id, client_id)
-    background_tasks.add_task(
-        _import_selected_files_task,
-        job_id,
-        accepted,
-        project_id,
-        client_id,
-    )
-    return {
-        "job_id": job_id,
-        "task_id": job_id,
-        "project_id": project_id,
-        "state": "pending",
-        "total": len(accepted),
-        "rejected": rejected,
-    }
+        raise SoundBotAPIError("no_importable_files", "没有可导入的音频文件", details={"rejected": rejected})
+    job_id = await asyncio.to_thread(catalog.create_import, db, project_id, paths=accepted)
+    background_tasks.add_task(_run_catalog_job, job_id, project_id, request.client_id or "default")
+    return {"job_id": job_id, "task_id": job_id, "project_id": project_id,
+            "state": "pending", "total": len(accepted), "rejected": rejected}
 
 
 @app.post("/api/v1/projects/{project_id}/imports")
-async def import_project_files(
-    project_id: str,
-    request: schemas.ProjectImportRequest,
-    background_tasks: BackgroundTasks,
-):
-    """Import exactly one folder or file list into the path-scoped project."""
+async def import_project_files(project_id: str, request: schemas.ProjectImportRequest,
+                               background_tasks: BackgroundTasks):
     if request.folder_path is not None:
-        return await _start_folder_import(
-            project_id,
-            request.folder_path,
-            request.recursive,
-            request.client_id or "default",
-            background_tasks,
-        )
-    payload = schemas.ImportFilesRequest(
-        file_paths=request.file_paths or [],
-        client_id=request.client_id,
-        project_id=project_id,
+        return await _start_folder_import(project_id, request.folder_path, request.recursive,
+                                          request.client_id or "default", background_tasks)
+    return await import_selected_files(
+        schemas.ImportFilesRequest(project_id=project_id, client_id=request.client_id,
+                                   file_paths=request.file_paths), background_tasks
     )
-    return await import_selected_files(payload, background_tasks)
 
 
-async def _import_selected_files_task(
-    job_id: str,
-    file_paths: List[str],
-    project_id: str,
-    client_id: str,
-) -> None:
-    if project_id in _projects_deleting:
-        get_db_manager().update_job(
-            job_id, state="cancelled", stage="project_deleting"
-        )
-        return
-    async with _get_project_index_lock(project_id):
-        if project_id in _projects_deleting or not get_db_manager().get_project(project_id):
-            get_db_manager().update_job(
-                job_id, state="cancelled", stage="project_deleting"
-            )
-            return
-        await _import_selected_files_task_locked(
-            job_id, file_paths, project_id, client_id
-        )
-
-
-async def _import_selected_files_task_locked(
-    job_id: str,
-    file_paths: List[str],
-    project_id: str,
-    client_id: str,
-) -> None:
-    from core.audio_service import get_audio_service, AudioServiceError
-    from core.scanner import AudioScanner
-
-    db_manager = get_db_manager()
-    ws_manager = get_ws_manager()
-    service = get_audio_service()
-    scanner = AudioScanner(service)
-    folder_context = _load_logical_folder_context(project_id)
-    db_manager.update_job(job_id, state="running", stage="analyzing")
-    added = 0
-    failed = 0
-    try:
-        for index, file_path in enumerate(file_paths):
-            job = db_manager.get_job(job_id)
-            if (job and job["cancel_requested"]) or ws_manager.is_task_cancelled(job_id):
-                db_manager.update_job(
-                    job_id, state="cancelled", stage="cancelled", processed=index
-                )
-                return
-            candidate = await _prepare_import_candidate(
-                file_path, project_id, scanner, service
-            )
-            existing = candidate["existing"]
-            if not existing:
-                added += 1
-            audio_file = await _run_audio_work(scanner._process_file, Path(file_path))
-            if not audio_file:
-                failed += 1
-                await _record_probe_failure(
-                    project_id, candidate, folder_context=folder_context
-                )
-                db_manager.update_job(job_id, processed=index + 1, stage="failed_item")
-                await ws_manager.send_scan_progress(
-                    client_id,
-                    job_id,
-                    index + 1,
-                    len(file_paths),
-                    Path(file_path).name,
-                    "failed",
-                    progress=int(((index + 1) / len(file_paths)) * 100),
-                )
-                continue
-            waveform = None
-            waveform_error = None
-            try:
-                waveform = await _run_audio_work(service.waveform, audio_file.path)
-            except AudioServiceError as exc:
-                waveform_error = exc
-            source_fp = await _run_audio_work(service.fingerprint, audio_file.path)
-            record = AudioFileRecord(
-                path=audio_file.path,
-                filename=audio_file.filename,
-                duration=audio_file.duration,
-                sample_rate=audio_file.sample_rate,
-                channels=audio_file.channels,
-                file_size=audio_file.size,
-                peaks_json=json.dumps(waveform.peaks) if waveform else None,
-                tags="[]",
-                source_fingerprint=source_fp.source_key,
-                waveform_fingerprint=waveform.fingerprint.key if waveform else None,
-                waveform_version=int(source_fp.waveform_version),
-            )
-            file_uuid = await _run_audio_work(
-                db_manager.upsert_file, record, project_id
-            )
-            if waveform_error:
-                db_manager.set_artifact_state(
-                    project_id, file_uuid, "waveform", "failed",
-                    source_fingerprint=source_fp.source_key,
-                    error_code=waveform_error.code,
-                    error_message=waveform_error.message,
-                )
-            if is_embedder_available():
-                try:
-                    indexer = _get_active_audio_indexer(project_id)
-                    indexed = await _run_model_work(
-                        indexer.add_single_audio,
-                        audio_file.path,
-                        {
-                            "filename": audio_file.filename,
-                            "duration": audio_file.duration,
-                            "sample_rate": audio_file.sample_rate,
-                            "channels": audio_file.channels,
-                            "format": audio_file.format,
-                            "size": audio_file.size,
-                            "project_id": project_id,
-                            "file_id": file_uuid,
-                        },
-                    )
-                    db_manager.set_artifact_state(
-                        project_id,
-                        file_uuid,
-                        "audio_vector",
-                        "ready" if indexed else "failed",
-                        source_fingerprint=source_fp.source_key,
-                        engine_fingerprint=(
-                            indexer.get_manifest().get("engine_fingerprint")
-                            if indexed else None
-                        ),
-                        error_code=None if indexed else "audio_index_failed",
-                    )
-                except Exception as exc:
-                    db_manager.set_artifact_state(
-                        project_id, file_uuid, "audio_vector", "failed",
-                        error_code="audio_index_failed", error_message=str(exc),
-                    )
-            await _index_text_metadata_artifact(
-                project_id,
-                file_uuid,
-                audio_file,
-                tags=existing.tags if existing else "[]",
-                folder_context=folder_context,
-            )
-            db_manager.update_job(job_id, processed=index + 1, stage="indexing")
-            await ws_manager.send_scan_progress(
-                client_id,
-                job_id,
-                index + 1,
-                len(file_paths),
-                audio_file.filename,
-                "indexing",
-                progress=int(((index + 1) / len(file_paths)) * 100),
-            )
-        await _bump_project_index_revision(project_id)
-        db_manager.update_job(
-            job_id,
-            state="completed",
-            stage="done",
-            processed=len(file_paths),
-            error_message=f"{failed} files failed" if failed else None,
-        )
-        await ws_manager.send_scan_complete(
-            client_id, job_id, len(file_paths), added, len(file_paths) - added
-        )
-    except Exception as exc:
-        logger.exception(f"文件导入失败: {exc}")
-        db_manager.update_job(
-            job_id,
-            state="failed",
-            stage="failed",
-            error_code="import_failed",
-            error_message=str(exc),
-        )
-        await ws_manager.send_scan_error(client_id, job_id, str(exc))
-    finally:
-        ws_manager.unregister_task(job_id)
+@app.get("/api/v1/jobs/active")
+async def active_background_jobs():
+    return await asyncio.to_thread(catalog.active_jobs, get_db_manager())
 
 
 @app.get("/api/v1/jobs/{job_id}")
 async def get_background_job(job_id: str):
-    job = get_db_manager().get_job(job_id)
+    job = await asyncio.to_thread(catalog.import_status, get_db_manager(), job_id)
     if not job:
         raise SoundBotAPIError("job_not_found", "任务不存在", status_code=404)
     return job
 
 
+@app.get("/api/v1/projects/{project_id}/jobs")
+def list_library_jobs(project_id: str):
+    db = _require_library(project_id)
+    return catalog.list_jobs(db, project_id)
+
+
 @app.delete("/api/v1/jobs/{job_id}")
 async def cancel_background_job(job_id: str):
-    db_manager = get_db_manager()
-    job = db_manager.get_job(job_id)
-    if not job:
-        raise SoundBotAPIError("job_not_found", "任务不存在", status_code=404)
-    if job["state"] in {"completed", "failed", "cancelled"}:
-        return {"job_id": job_id, "state": job["state"], "cancel_requested": False}
-    db_manager.update_job(job_id, cancel_requested=1)
-    get_ws_manager().cancel_task(job_id)
-    return {"job_id": job_id, "state": job["state"], "cancel_requested": True}
+    db = get_db_manager()
+
+    def cancel():
+        with db.get_cursor() as cur:
+            cur.execute("""UPDATE jobs SET cancel_requested=1,
+                stage=CASE WHEN state='pending' THEN 'paused' ELSE stage END,
+                state=CASE WHEN state='pending' THEN 'cancelled' ELSE state END
+                WHERE id=? AND state IN ('pending','running')""", (job_id,))
+
+    await asyncio.to_thread(cancel)
+    return await get_background_job(job_id)
 
 
-async def _index_text_metadata_artifact(
-    project_id: str,
-    file_uuid: str,
-    audio_file: Any,
-    tags: Any = "[]",
-    *,
-    folder_context: Optional[Sequence[Mapping[str, Any]]] = None,
-) -> bool:
-    db_manager = get_db_manager()
-    record = db_manager.get_file_by_uuid(file_uuid, project_id)
-    source_fingerprint = record.source_fingerprint if record else None
+@app.post("/api/v1/jobs/{job_id}/resume")
+async def resume_background_job(job_id: str, background_tasks: BackgroundTasks):
+    db = get_db_manager()
+    job = await get_background_job(job_id)
+    await asyncio.to_thread(_require_library, job["project_id"])
+    def resume():
+        with db.get_cursor() as cur:
+            return cur.execute("""UPDATE jobs SET state='pending',stage='queued',cancel_requested=0,
+                error_message=NULL,error_code=NULL WHERE id=? AND kind='catalog_import'
+                AND state IN ('cancelled','failed') RETURNING id""", (job_id,)).fetchone()
+
+    if not await asyncio.to_thread(resume):
+        raise SoundBotAPIError("job_not_resumable", "此任务无法继续", status_code=409)
+    background_tasks.add_task(_run_catalog_job, job_id, job["project_id"])
+    return {"job_id": job_id}
+
+
+@app.post("/api/v1/jobs/{job_id}/retry")
+async def retry_background_job(job_id: str, background_tasks: BackgroundTasks):
+    job = await get_background_job(job_id)
+    project_id = job["project_id"]
+    db = await asyncio.to_thread(_require_library, project_id)
+    if job["kind"] != "catalog_import" or job["state"] != "completed":
+        raise SoundBotAPIError("job_not_retryable", "请等待导入结束后重试失败项", status_code=409)
     try:
-        metadata = _build_text_metadata_payload(
-            project_id,
-            file_uuid,
-            audio_file,
-            tags=tags,
-            source_fingerprint=source_fingerprint,
-            folder_context=folder_context,
-        )
-        result = await _get_active_text_indexer(project_id).upsert_metadata([metadata])
-        success = result.get("indexed", 0) == 1
-        db_manager.set_artifact_state(
-            project_id,
-            file_uuid,
-            "text_vector",
-            "ready" if success else "failed",
-            source_fingerprint=source_fingerprint,
-            engine_fingerprint=result.get("fingerprint"),
-            error_code=None if success else "text_index_failed",
-        )
-        return success
-    except Exception as exc:
-        db_manager.set_artifact_state(
-            project_id,
-            file_uuid,
-            "text_vector",
-            "failed",
-            error_code="text_index_failed",
-            error_message=str(exc),
-        )
-        logger.warning(f"文本元数据索引失败 {audio_file.path}: {exc}")
-        return False
+        retry_id = await asyncio.to_thread(catalog.retry_import, db, job_id, project_id)
+    except ValueError as exc:
+        raise SoundBotAPIError("job_not_retryable", str(exc), status_code=409) from exc
+    background_tasks.add_task(_run_catalog_job, retry_id, project_id)
+    return {"job_id": retry_id}
 
 
-def _source_value(source: Any, key: str, default: Any = None) -> Any:
-    if isinstance(source, Mapping):
-        return source.get(key, default)
-    return getattr(source, key, default)
-
-
-def _flatten_metadata_values(value: Any) -> List[str]:
-    """Flatten user/file metadata into deterministic searchable strings."""
-    if value is None:
-        return []
-    if isinstance(value, str):
-        rendered = value.strip()
-        if not rendered:
-            return []
-        if rendered[:1] in {"[", "{"}:
-            try:
-                return _flatten_metadata_values(json.loads(rendered))
-            except (TypeError, ValueError):
-                pass
-        return [rendered]
-    if isinstance(value, Mapping):
-        result: List[str] = []
-        for key in sorted(value, key=lambda item: str(item)):
-            result.extend(_flatten_metadata_values(key))
-            result.extend(_flatten_metadata_values(value[key]))
-        return result
-    if isinstance(value, (list, tuple, set, frozenset)):
-        result = []
-        for item in value:
-            result.extend(_flatten_metadata_values(item))
-        return result
-    return [str(value)]
-
-
-def _load_logical_folder_context(project_id: str) -> Sequence[Mapping[str, Any]]:
-    """Snapshot imported mappings and their user-facing folder metadata."""
-    db_manager = get_db_manager()
-    folders = {
-        str(folder["id"]): folder
-        for folder in db_manager.get_user_folders(project_id)
-    }
-    context: List[Dict[str, Any]] = []
-    for mapping in db_manager.get_imported_folder_mappings(project_id):
-        folder = folders.get(str(mapping.get("user_folder_id") or ""))
-        context.append({
-            "folder_path": mapping.get("folder_path") or "",
-            "canonical_path": canonicalize_path(mapping.get("folder_path") or ""),
-            "logical_folder": (folder or {}).get("name") or "",
-            "description": (folder or {}).get("description") or "",
-            "user_folder_id": mapping.get("user_folder_id"),
-        })
-    # Longest ancestor wins when an import root and one of its nested folders
-    # are both present in the mapping table.
-    from core.index_text import FolderContext
-    return FolderContext(sorted(
-        context,
-        key=lambda item: len(str(item.get("canonical_path") or "")),
-        reverse=True,
-    ))
-
-
-def _derive_ucs_metadata(values: Sequence[Any]) -> Dict[str, Any]:
-    """Derive UCS categories and their synonyms from filename/user metadata."""
-    from core.ucs_keywords import get_ucs_keywords
-    from core.index_text import ucs_matcher
-
-    flattened: List[str] = []
-    for value in values:
-        flattened.extend(_flatten_metadata_values(value))
-    corpus = " ".join(flattened).casefold()
-    normalized_corpus = " ".join(
-        token for token in re.split(r"[^0-9a-z\u3400-\u9fff]+", corpus) if token
-    )
-    return ucs_matcher(get_ucs_keywords()).match(normalized_corpus)
-
-
-def _build_text_metadata_payload(
-    project_id: str,
-    file_uuid: str,
-    source: Any,
-    *,
-    tags: Any = "[]",
-    source_fingerprint: Optional[str] = None,
-    folder_context: Optional[Sequence[Mapping[str, Any]]] = None,
-) -> Dict[str, Any]:
-    """Build the complete, project-scoped metadata document for text indexing."""
-    file_path = str(_source_value(source, "file_path") or _source_value(source, "path") or "")
-    filename = str(_source_value(source, "filename") or Path(file_path).name)
-    parsed_name = str(_source_value(source, "parsed_name") or "")
-    name_description = str(_source_value(source, "name_description") or "")
-    if not parsed_name or not name_description:
-        stem = Path(filename).stem
-        derived = " ".join(
-            part for part in re.split(r"[_\-\s.]+", stem) if part
-        )
-        parsed_name = parsed_name or derived
-        name_description = name_description or derived
-
-    from core.index_text import FolderContext
-    context = folder_context if folder_context is not None else _load_logical_folder_context(project_id)
-    logical = context.find(file_path) if isinstance(context, FolderContext) else next(
-        (
-            item for item in context
-            if item.get("user_folder_id")
-            and canonical_path_is_within(
-                file_path, str(item.get("folder_path") or "")
-            )
-        ),
-        {},
-    )
-    logical_folder = str(logical.get("logical_folder") or "")
-    description = str(logical.get("description") or "")
-    metadata_tags = _source_value(source, "metadata_tags", {}) or {}
-    ucs = _derive_ucs_metadata((
-        filename,
-        tags,
-        metadata_tags,
-        logical_folder,
-        description,
-        name_description,
-    ))
-    return {
-        "file_id": file_uuid,
-        "file_path": file_path,
-        "filename": filename,
-        "folder_path": _source_value(source, "folder_path", "") or str(Path(file_path).parent),
-        "logical_folder": logical_folder,
-        "logical_folder_id": logical.get("user_folder_id") or "",
-        "description": description,
-        "parsed_name": parsed_name,
-        "name_description": name_description,
-        "metadata_tags": metadata_tags,
-        "ucs_category": ucs["search_text"],
-        "ucs_categories": ucs["categories"],
-        "ucs_keywords": ucs["keywords"],
-        "duration": float(_source_value(source, "duration", 0.0) or 0.0),
-        "sample_rate": int(_source_value(source, "sample_rate", 0) or 0),
-        "channels": int(_source_value(source, "channels", 0) or 0),
-        "format": str(_source_value(source, "format") or Path(file_path).suffix.lower().lstrip(".")),
-        "size": int(_source_value(source, "size", _source_value(source, "file_size", 0)) or 0),
-        "tags": tags,
-        "source_fingerprint": source_fingerprint,
-        "project_id": project_id,
-    }
-
-
-def _get_active_audio_indexer(project_id: str):
-    from core.index_lifecycle import get_active_audio_indexer
-
-    return get_active_audio_indexer(get_db_manager(), project_id)
-
-
-def _get_active_text_indexer(project_id: str):
-    from core.index_lifecycle import get_active_text_indexer
-
-    return get_active_text_indexer(get_db_manager(), project_id)
-
-
-def _manifest_update_values(manifest: Dict[str, Any]) -> Dict[str, Any]:
-    return {
-        "collection_name": manifest.get("collection"),
-        "engine_fingerprint": manifest.get("engine_fingerprint"),
-        "model_id": manifest.get("model_id"),
-        "model_revision": manifest.get("model_revision"),
-        "dimensions": manifest.get("dimensions"),
-        "preprocessing_version": manifest.get("preprocessing_version"),
-        "metric": manifest.get("metric") or "cosine",
-        "state": "rebuild_required" if manifest.get("needs_rebuild") else "ready",
-    }
-
-
-async def _bump_project_index_revision(project_id: str) -> None:
-    db_manager = get_db_manager()
-    for kind, indexer in (
-        ("audio_vector", _get_active_audio_indexer(project_id)),
-        ("text_vector", _get_active_text_indexer(project_id)),
-    ):
-        db_manager.upsert_index_manifest(
-            project_id,
-            kind,
-            **_manifest_update_values(indexer.get_manifest()),
-            revision_increment=1,
-        )
-    try:
-        await _get_project_searcher(project_id).clear_cache()
-    except Exception as exc:
-        logger.debug(f"索引版本已更新，旧搜索缓存将自然失效: {exc}")
-
-
-def _find_mapping_by_path(
-    mappings: Sequence[Mapping[str, Any]], folder_path: str
-) -> Optional[Mapping[str, Any]]:
-    target = canonicalize_path(folder_path)
-    return next(
-        (
-            mapping for mapping in mappings
-            if canonicalize_path(str(mapping.get("folder_path") or "")) == target
-        ),
-        None,
-    )
-
-
-def _invalidate_text_metadata_for_paths_locked(
-    project_id: str,
-    folder_paths: Sequence[str],
-    background_tasks: BackgroundTasks,
-) -> Dict[str, Any]:
-    """Invalidate affected metadata and enqueue repair while caller holds the lock."""
-    db_manager = get_db_manager()
-    affected = db_manager.mark_text_artifacts_for_folders(
-        project_id, folder_paths, "stale"
-    )
-    if not affected:
-        return {"affected_files": 0, "reindex_job_id": None}
-
-    db_manager.upsert_index_manifest(
-        project_id,
-        "text_vector",
-        state="stale",
-        revision_increment=1,
-    )
-    # Reset, rather than instantiate, the project-scoped search clients.  A
-    # subsequent request will observe the new manifest revision in its cache
-    # key while the active collection remains searchable during reconciliation.
-    from core.search_engine import reset_optimized_searcher
-    from core.ai_chat_service import reset_ai_chat_service
-
-    reset_optimized_searcher(project_id)
-    reset_ai_chat_service(project_id)
-    job_id = db_manager.create_job(project_id, "index_reconcile", affected)
-    background_tasks.add_task(
-        _repair_index_task,
-        job_id,
-        project_id,
-        ["text_vector"],
-        "reconcile",
-    )
-    return {"affected_files": affected, "reindex_job_id": job_id}
-
-
-async def _scan_and_import_task(
-    task_id: str,
-    folder_path: str,
-    recursive: bool,
-    client_id: str,
-    project_id: str,
-):
-    if project_id in _projects_deleting:
-        get_db_manager().update_job(
-            task_id, state="cancelled", stage="project_deleting"
-        )
-        return
-    async with _get_project_index_lock(project_id):
-        if project_id in _projects_deleting or not get_db_manager().get_project(project_id):
-            get_db_manager().update_job(
-                task_id, state="cancelled", stage="project_deleting"
-            )
-            return
-        await _scan_and_import_task_locked(
-            task_id, folder_path, recursive, client_id, project_id
-        )
-
-
-async def _scan_and_import_task_locked(
-    task_id: str,
-    folder_path: str,
-    recursive: bool,
-    client_id: str,
-    project_id: str,
-):
-    """
-    后台扫描导入任务
-
-    执行流程：
-    1. 扫描所有音频文件
-    2. 检查文件是否已存在于数据库
-    3. 对新文件计算波形峰值
-    4. 写入 SQLite 数据库
-    5. 通过 WebSocket 推送进度
-    """
-    from core.scanner import AudioScanner
-    from core.audio_service import get_audio_service, AudioServiceError
-
-    ws_manager = get_ws_manager()
-    db_manager = get_db_manager()
-    scanner = AudioScanner()
-    audio_service = get_audio_service()
-
-    logger.info(f"[SCAN_TASK] 任务ID: {task_id}, 文件夹: {folder_path}, 递归: {recursive}, 客户端: {client_id}, 工程: {project_id}")
-    logger.info(f"[SCAN_TASK] ws_manager 连接数: {ws_manager.get_connection_count()}")
-    logger.info(f"[SCAN_TASK] 活跃连接: {list(ws_manager.active_connections.keys())}")
-
-    try:
-        # 第一步：扫描所有文件
-        logger.info(f"[SCAN_TASK] 发送扫描状态: 正在扫描文件...")
-        await ws_manager.send_scan_status(
-            client_id, task_id, "scanning", "正在扫描文件..."
-        )
-        logger.info(f"[SCAN_TASK] 扫描状态已发送，当前连接数: {ws_manager.get_connection_count()}")
-
-        # Persist every supported path before probing it. A corrupt file is
-        # still a durable library record with repairable failed artifacts.
-        db_manager.update_job(task_id, state="running", stage="scanning")
-        candidate_paths = await _run_audio_work(
-            scanner.collect_audio_paths, folder_path, recursive
-        )
-        total = len(candidate_paths)
-        db_manager.update_job(task_id, total=total)
-        candidates: Dict[str, Dict[str, Any]] = {}
-        added = 0
-        for candidate_index, candidate_path in enumerate(candidate_paths):
-            if ws_manager.is_task_cancelled(task_id):
-                db_manager.update_job(
-                    task_id,
-                    state="cancelled",
-                    stage="cancelled",
-                    processed=candidate_index,
-                )
-                return
-            candidate = await _prepare_import_candidate(
-                str(candidate_path),
-                project_id,
-                scanner,
-                audio_service,
-                import_root=folder_path,
-            )
-            candidates[canonicalize_path(str(candidate_path))] = candidate
-            if not candidate["existing"]:
-                added += 1
-
-        # Decode/probe only after SQLite owns the candidate set.
-        audio_files, folder_structure = await _run_audio_work(
-            scanner.scan_with_structure, folder_path, recursive
-        )
-        decoded_keys = {canonicalize_path(item.path) for item in audio_files}
-        probe_failures = [
-            candidate for key, candidate in candidates.items() if key not in decoded_keys
-        ]
-        logger.info(
-            f"[SCAN_TASK] 扫描完成，候选 {total} 个，"
-            f"可解码 {len(audio_files)} 个，失败 {len(probe_failures)} 个"
-        )
-
-        # 发送扫描统计日志到前端
-        await ws_manager.send_scan_log(
-            client_id, task_id, 'info',
-            f"扫描完成统计: 找到 {total} 个音频文件",
-            {
-                'total': total,
-                'decodable': len(audio_files),
-                'failed': len(probe_failures),
-                'folder_path': folder_path,
-            }
-        )
-
-        # 发送文件夹结构到前端
-        await ws_manager.send_folder_structure(
-            client_id, task_id, folder_structure.model_dump()
-        )
-
-        # 创建导入文件夹映射记录（未分类）
+@app.get("/api/v1/projects/{project_id}/catalog")
+async def list_library_items(project_id: str, q: str = Query("", max_length=300),
+                             folder: str = None, group: str = None, tag: str = None,
+                             ucs: str = None, filename_category: str = Query(None, max_length=32),
+                             favorite: bool = False, format: str = None,
+                             channels: int = None, min_duration: float = None, max_duration: float = None,
+                             sort: str = "newest", limit: int = Query(100, ge=1, le=200),
+                             cursor: str = None, include_total: bool = True):
+    decoded = None
+    if cursor is not None:
         try:
-            from core.scanner import FolderNode
+            decoded = json.loads(cursor)
+            if (not isinstance(decoded, list) or len(decoded) != 2 or
+                    type(decoded[1]) is not int or type(decoded[0]) not in (str, float, int)):
+                raise ValueError
+        except ValueError:
+            raise SoundBotAPIError("invalid_cursor", "无效的分页位置")
 
-            def collect_folder_paths(node: FolderNode, paths: list):
-                """递归收集所有文件夹路径"""
-                if node.path:
-                    paths.append(node.path)
-                for child in node.children:
-                    collect_folder_paths(child, paths)
-
-            folder_paths = []
-            collect_folder_paths(folder_structure, folder_paths)
-
-            # 为每个文件夹创建映射记录（未分类，user_folder_id 为 None）
-            for folder_path in folder_paths:
-                db_manager.add_imported_folder_mapping(
-                    project_id=project_id,
-                    folder_path=folder_path,
-                    user_folder_id=None,
-                    folder_name=Path(folder_path).name
-                )
-
-            logger.info(f"[SCAN_TASK] 创建了 {len(folder_paths)} 个文件夹映射记录")
-        except Exception as e:
-            logger.warning(f"[SCAN_TASK] 创建文件夹映射记录失败: {e}")
-
-        # Use one immutable mapping snapshot for this locked import.  Nested
-        # mappings are already ordered longest-first by the helper.
-        folder_context = _load_logical_folder_context(project_id)
-
-        if total == 0:
-            await ws_manager.send_scan_complete(
-                client_id, task_id, 0, 0, 0, "未找到音频文件"
-            )
-            ws_manager.unregister_task(task_id)
-            db_manager.update_job(task_id, state="completed", stage="done", processed=0)
-            return
-
-        logger.info(f"开始导入 {total} 个文件到 SQLite")
-
-        # 第二步：逐个处理文件
-        skipped = 0
-        indexed = 0
-
-        for i, audio_file in enumerate(audio_files):
-            # 检查是否取消
-            if ws_manager.is_task_cancelled(task_id):
-                await ws_manager.send_scan_complete(
-                    client_id, task_id, total, added, i - added,
-                    "用户取消"
-                )
-                ws_manager.unregister_task(task_id)
-                db_manager.update_job(
-                    task_id, state="cancelled", stage="cancelled", processed=i
-                )
-                return
-
-            current_file = Path(audio_file.path).name
-            progress_pct = int((i / total) * 100)
-
-            # 发送进度 - 扫描阶段 (0-40%)
-            await ws_manager.send_scan_progress(
-                client_id, task_id, i, total, current_file, "scanning",
-                progress=int(progress_pct * 0.4)
-            )
-
-            # Existing metadata is not sufficient evidence that waveform/vector
-            # artifacts are healthy. Reconcile it instead of permanently skipping.
-            candidate = candidates[canonicalize_path(audio_file.path)]
-            existing_record = candidate["existing"]
-
-            # 发送进度 - 分析阶段 (40-70%)
-            await ws_manager.send_scan_progress(
-                client_id, task_id, i, total, current_file, "analyzing",
-                progress=int(40 + progress_pct * 0.3)
-            )
-
-            # 计算波形峰值
-            peaks_json = None
-            waveform_fingerprint = None
-            waveform_version = 0
-            source_fingerprint = None
-            waveform_error = None
-            try:
-                source_fp = await _run_audio_work(
-                    audio_service.fingerprint, audio_file.path
-                )
-                source_fingerprint = source_fp.source_key
-                cached_is_current = bool(
-                    existing_record
-                    and existing_record.get_peaks()
-                    and existing_record.source_fingerprint == source_fingerprint
-                    and str(existing_record.waveform_version) == str(source_fp.waveform_version)
-                )
-                if not cached_is_current:
-                    waveform = await _run_audio_work(
-                        audio_service.waveform, audio_file.path
-                    )
-                    peaks_json = json.dumps(waveform.peaks)
-                    waveform_fingerprint = waveform.fingerprint.key
-                    waveform_version = int(waveform.fingerprint.waveform_version)
-                else:
-                    skipped += 1
-            except AudioServiceError as e:
-                logger.warning(f"计算波形失败 {audio_file.path}: {e.message}")
-                waveform_error = e
-
-            # 发送进度 - 保存到数据库阶段 (70-85%)
-            await ws_manager.send_scan_progress(
-                client_id, task_id, i, total, current_file, "saving",
-                progress=int(70 + progress_pct * 0.15)
-            )
-
-            # 写入数据库（使用当前工程ID）
-            record = AudioFileRecord(
-                path=audio_file.path,
-                filename=audio_file.filename,
-                duration=audio_file.duration,
-                sample_rate=audio_file.sample_rate,
-                channels=audio_file.channels,
-                file_size=audio_file.size,
-                peaks_json=peaks_json,
-                tags='[]',
-                source_fingerprint=source_fingerprint,
-                waveform_fingerprint=waveform_fingerprint,
-                waveform_version=waveform_version,
-            )
-            file_uuid = await _run_audio_work(
-                db_manager.upsert_file, record, project_id
-            )
-            if file_uuid:
-                if waveform_error:
-                    db_manager.set_artifact_state(
-                        project_id,
-                        file_uuid,
-                        "waveform",
-                        "failed",
-                        source_fingerprint=source_fingerprint,
-                        error_code=waveform_error.code,
-                        error_message=waveform_error.message,
-                    )
-                if added and (i + 1) % 10 == 0:
-                    logger.info(f"[SCAN_TASK] 已添加 {added} 个文件，当前: {current_file}")
-
-                # 发送进度 - 向量索引阶段 (85-100%)
-                await ws_manager.send_scan_progress(
-                    client_id, task_id, i, total, current_file, "indexing",
-                    progress=int(85 + progress_pct * 0.15)
-                )
-
-                try:
-                    if is_embedder_available():
-                        indexer = _get_active_audio_indexer(project_id)
-                        index_success = await _run_model_work(indexer.add_single_audio, audio_file.path, {
-                            "filename": audio_file.filename,
-                            "duration": audio_file.duration,
-                            "sample_rate": audio_file.sample_rate,
-                            "channels": audio_file.channels,
-                            "format": audio_file.format,
-                            "size": audio_file.size,
-                            "project_id": project_id,
-                            "file_id": file_uuid,
-                        })
-                        if index_success:
-                            indexed += 1
-                            db_manager.set_artifact_state(
-                                project_id,
-                                file_uuid,
-                                "audio_vector",
-                                "ready",
-                                source_fingerprint=source_fingerprint,
-                                engine_fingerprint=indexer.get_manifest().get(
-                                    "engine_fingerprint"
-                                ),
-                            )
-                        else:
-                            db_manager.set_artifact_state(
-                                project_id, file_uuid, "audio_vector", "failed",
-                                error_code="audio_index_failed",
-                                error_message="CLAP indexer returned false",
-                            )
-                except Exception as e:
-                    logger.warning(f"生成语义索引失败 {audio_file.path}: {e}")
-                    db_manager.set_artifact_state(
-                        project_id, file_uuid, "audio_vector", "failed",
-                        error_code="audio_index_failed", error_message=str(e),
-                    )
-                await _index_text_metadata_artifact(
-                    project_id,
-                    file_uuid,
-                    audio_file,
-                    tags=existing_record.tags if existing_record else "[]",
-                    folder_context=folder_context,
-                )
-            db_manager.update_job(task_id, processed=i + 1, stage="indexing")
-
-        for failure_index, candidate in enumerate(probe_failures, start=len(audio_files)):
-            if ws_manager.is_task_cancelled(task_id):
-                db_manager.update_job(
-                    task_id,
-                    state="cancelled",
-                    stage="cancelled",
-                    processed=failure_index,
-                )
-                return
-            await _record_probe_failure(
-                project_id, candidate, folder_context=folder_context
-            )
-            db_manager.update_job(
-                task_id,
-                processed=failure_index + 1,
-                stage="failed_item",
-            )
-            await ws_manager.send_scan_progress(
-                client_id,
-                task_id,
-                failure_index + 1,
-                total,
-                candidate["audio_file"].filename,
-                "failed",
-                progress=int(((failure_index + 1) / total) * 100),
-            )
-
-        await _bump_project_index_revision(project_id)
-        await ws_manager.send_scan_complete(
-            client_id, task_id, total, added, skipped
+    def search():
+        # Keep every SQLite call off the event loop: with a rollback journal a busy
+        # writer would otherwise freeze all requests while the search waits.
+        db = _require_library(project_id)
+        return catalog.list_items(
+            db, project_id, query=q, folder=folder, group=group, tag=tag,
+            ucs=ucs, filename_category=filename_category, favorite=favorite,
+            audio_format=format, channels=channels, min_duration=min_duration,
+            max_duration=max_duration, sort=sort, limit=limit, cursor=decoded, count=include_total and not cursor
         )
-        ws_manager.unregister_task(task_id)
-        db_manager.update_job(
-            task_id,
-            state="completed",
-            stage="done",
-            processed=total,
-            error_message=(
-                f"{len(probe_failures)} files failed to decode"
-                if probe_failures else None
-            ),
-        )
-        logger.info(f"导入完成: 新增 {added} 个文件，跳过 {skipped} 个")
 
-    except Exception as e:
-        logger.error(f"扫描导入失败: {e}")
-        db_manager.update_job(
-            task_id, state="failed", stage="failed",
-            error_code="import_failed", error_message=str(e),
-        )
-        await ws_manager.send_scan_error(client_id, task_id, str(e))
-        ws_manager.unregister_task(task_id)
+    return await asyncio.to_thread(search)
 
 
-# ==================== SQLite 数据库 API ====================
+@app.get("/api/v1/projects/{project_id}/catalog/folders")
+def list_library_folders(project_id: str, folder: str = None):
+    return catalog.folders(_require_library(project_id), project_id, folder)
+
+
+@app.get("/api/v1/projects/{project_id}/catalog/items/{file_id}")
+def get_library_item(project_id: str, file_id: str):
+    result = catalog.list_items(_require_library(project_id), project_id, file_id=file_id, limit=1)
+    if not result["files"]:
+        raise SoundBotAPIError("file_not_found", "素材已移出音效库", status_code=404)
+    return result["files"][0]
+
+
+@app.get("/api/v1/projects/{project_id}/catalog/facets")
+def get_library_facets(project_id: str):
+    return catalog.facets(_require_library(project_id), project_id)
+
+
+class TagFolderCreate(BaseModel):
+    name: str = Field(max_length=100)
+
+
+class TagFolderAssignment(BaseModel):
+    tag: str = Field(min_length=1, max_length=200)
+    folder_id: str | None = Field(max_length=32)
+
+
+@app.post("/api/v1/projects/{project_id}/catalog/tag-folders", status_code=201)
+async def create_library_tag_folder(project_id: str, request: TagFolderCreate):
+    db = await asyncio.to_thread(_require_library, project_id)
+    try:
+        folder = await asyncio.to_thread(catalog.create_tag_folder, db, project_id, request.name)
+    except ValueError as exc:
+        raise SoundBotAPIError("invalid_tag_folder_name", str(exc)) from exc
+    if folder is None:
+        await asyncio.to_thread(_require_library, project_id)
+        raise SoundBotAPIError("tag_folder_name_exists", "同名标签夹已存在", status_code=409)
+    return folder
+
+
+@app.delete("/api/v1/projects/{project_id}/catalog/tag-folders/{folder_id}", status_code=204)
+async def delete_library_tag_folder(project_id: str, folder_id: str):
+    db = await asyncio.to_thread(_require_library, project_id)
+    removed = await asyncio.to_thread(catalog.delete_tag_folder, db, project_id, folder_id)
+    if not removed:
+        raise SoundBotAPIError("tag_folder_not_found", "标签夹不存在", status_code=404)
+
+
+@app.put("/api/v1/projects/{project_id}/catalog/tag-folder-assignment", status_code=204)
+async def set_library_tag_folder(project_id: str, request: TagFolderAssignment):
+    db = await asyncio.to_thread(_require_library, project_id)
+    assigned = await asyncio.to_thread(catalog.place_tag, db, project_id,
+                                       request.tag, request.folder_id)
+    if not assigned:
+        raise SoundBotAPIError("tag_folder_not_found", "标签夹不存在", status_code=404)
+
+
+@app.get("/api/v1/projects/{project_id}/catalog/items/{file_id}/groups")
+def get_asset_groups(project_id: str, file_id: str):
+    return catalog.asset_groups(_require_library(project_id), project_id, file_id)
+
+
+@app.get("/api/v1/projects/{project_id}/sources")
+def list_library_sources(project_id: str):
+    return catalog.sources(_require_library(project_id), project_id)
+
+
+@app.post("/api/v1/projects/{project_id}/sources/{source_id}/scan")
+async def scan_library_source(project_id: str, source_id: str, background_tasks: BackgroundTasks):
+    db = await asyncio.to_thread(_require_library, project_id)
+    try:
+        job_id = await asyncio.to_thread(catalog.create_import, db, project_id, source_id=source_id)
+    except ValueError as exc:
+        raise SoundBotAPIError("source_not_found", "来源目录不存在", status_code=404) from exc
+    background_tasks.add_task(_run_catalog_job, job_id, project_id)
+    return {"task_id": job_id, "job_id": job_id, "project_id": project_id, "state": "pending"}
+
+
+@app.delete("/api/v1/projects/{project_id}/sources/{source_id}")
+async def remove_library_source(project_id: str, source_id: str):
+    db = await asyncio.to_thread(_require_library, project_id)
+    removed = await asyncio.to_thread(catalog.remove_source, db, project_id, source_id)
+    if removed is None:
+        raise SoundBotAPIError("source_not_found", "来源目录不存在", status_code=404)
+    return {"removed": removed}
+
+
+class RemoveCatalogFolder(BaseModel):
+    path: str = Field(min_length=1, max_length=32767)
+
+
+@app.post("/api/v1/projects/{project_id}/catalog/remove-folder")
+async def remove_catalog_folder(project_id: str, request: RemoveCatalogFolder):
+    if "\x00" in request.path or not Path(request.path).is_absolute():
+        raise SoundBotAPIError("invalid_folder_path", "请选择可用的素材目录")
+    db = await asyncio.to_thread(_require_library, project_id)
+    removed = await asyncio.to_thread(catalog.remove_folder_items, db,
+                                     project_id, request.path)
+    return {"removed": removed}
+
+
+class DismissCatalogFolder(RemoveCatalogFolder):
+    remove_import: bool = False
+
+
+@app.post("/api/v1/projects/{project_id}/catalog/dismiss-folder")
+async def dismiss_catalog_folder(project_id: str, request: DismissCatalogFolder):
+    if "\x00" in request.path or not Path(request.path).is_absolute():
+        raise SoundBotAPIError("invalid_folder_path", "请选择可用的素材目录")
+    db = await asyncio.to_thread(_require_library, project_id)
+    return await asyncio.to_thread(catalog.dismiss_folder, db, project_id,
+                                   request.path, remove_import=request.remove_import)
+
+
+class LibraryItemUpdate(BaseModel):
+    ids: List[str]
+    action: str
+    value: Any = None
+
+
+@app.post("/api/v1/projects/{project_id}/catalog/update")
+async def update_library_items(project_id: str, request: LibraryItemUpdate):
+    db = await asyncio.to_thread(_require_library, project_id)
+    if not 1 <= len(request.ids) <= 500:
+        raise SoundBotAPIError("invalid_selection", "请一次选择 1 至 500 条素材")
+    if request.action == "tags":
+        if not isinstance(request.value, list) or not all(
+            isinstance(item, str) and 0 < len(item) <= 200 for item in request.value
+        ) or len(request.value) > 100:
+            raise SoundBotAPIError("invalid_tags", "标签无效")
+    if request.action == "metadata":
+        value = request.value
+        if len(request.ids) != 1 or not isinstance(value, dict) or not all(
+            isinstance(value.get(key), str) and len(value[key]) <= limit
+            for key, limit in (("title", 255), ("description", 4096))
+        ):
+            raise SoundBotAPIError("invalid_metadata", "名称或描述无效")
+        tags = value.get("tags")
+        if tags is not None and (
+            not isinstance(tags, list) or len(tags) > 100
+            or not all(isinstance(tag, str) and 0 < len(tag) <= 200 for tag in tags)
+        ):
+            raise SoundBotAPIError("invalid_tags", "标签无效")
+    try:
+        changed = await asyncio.to_thread(catalog.mutate_items, db, project_id,
+                                          request.ids, request.action, request.value)
+        return {"updated": changed}
+    except ValueError as exc:
+        raise SoundBotAPIError("invalid_action", str(exc)) from exc
+
+
+class RelocateRequest(BaseModel):
+    destination: str
+    file_id: Optional[str] = None
+    source_id: Optional[str] = None
+
+
+@app.post("/api/v1/projects/{project_id}/catalog/relocate")
+async def relocate_library_items(project_id: str, request: RelocateRequest, background_tasks: BackgroundTasks):
+    import sqlite3
+
+    db = await asyncio.to_thread(_require_library, project_id)
+    if bool(request.file_id) == bool(request.source_id) or not Path(request.destination).is_absolute():
+        raise SoundBotAPIError("invalid_relocation", "请选择素材或来源目录的新位置")
+    try:
+        async with _get_project_index_lock(project_id):
+            updated = await asyncio.to_thread(
+                catalog.relocate, db, project_id, request.destination,
+                file_id=request.file_id, source_id=request.source_id
+            )
+            response = {"updated": updated}
+            if request.source_id:
+                job_id = await asyncio.to_thread(catalog.create_import, db, project_id, source_id=request.source_id)
+                background_tasks.add_task(_run_catalog_job, job_id, project_id)
+                response["job_id"] = job_id
+            return response
+    except (OSError, ValueError) as exc:
+        raise SoundBotAPIError("invalid_relocation", str(exc)) from exc
+    except sqlite3.IntegrityError as exc:
+        raise SoundBotAPIError("relocation_conflict", "新位置已有库记录", status_code=409) from exc
+
 
 @app.get("/api/v1/db/files")
-async def get_all_db_files(
+def get_all_db_files(
     limit: int = Query(default=200, ge=1, le=500),
     cursor: Optional[int] = Query(default=None, ge=1),
 ):
@@ -1758,7 +849,7 @@ async def get_all_db_files(
 
 
 @app.get("/api/v1/db/file/{path:path}")
-async def get_db_file(path: str):
+def get_db_file(path: str):
     """
     获取单个文件详情
 
@@ -1788,184 +879,26 @@ async def get_db_file(path: str):
 
 
 @app.put("/api/v1/db/file/{path:path}/tags")
-async def update_file_tags(
-    path: str,
-    background_tasks: BackgroundTasks,
-    payload: schemas.TagsRequest | List[str] = Body(...),
-):
-    """
-    更新文件标签
-
-    - **path**: URL 编码的文件路径
-    - **tags**: 新的标签列表
-    """
+def update_file_tags(path: str, payload: schemas.TagsRequest | List[str] = Body(...)):
     tags = payload.tags if isinstance(payload, schemas.TagsRequest) else payload
-    project_id = getattr(config, 'CURRENT_PROJECT_ID', 'default')
-    return await _update_tags(project_id, background_tasks, tags, path=path)
-
-
-@app.patch("/api/v1/projects/{project_id}/files/{file_id}/tags")
-async def update_project_file_tags(
-    project_id: str,
-    file_id: str,
-    payload: schemas.TagEditRequest,
-    background_tasks: BackgroundTasks,
-):
-    if not is_safe_project_id(project_id):
-        raise SoundBotAPIError("invalid_project_id", "工程 ID 非法", status_code=400)
-    return await _update_tags(
-        project_id, background_tasks, payload.tags, file_id=file_id, mode=payload.mode,
-    )
-
-
-async def _update_tags(
-    project_id: str,
-    background_tasks: BackgroundTasks,
-    tags: List[str],
-    *,
-    path: Optional[str] = None,
-    file_id: Optional[str] = None,
-    mode: str = "replace",
-):
-    from core.ai_chat_service import reset_ai_chat_service
-
-    db_manager = get_db_manager()
-    async with _get_project_index_lock(project_id):
-        if project_id in _projects_deleting:
-            raise SoundBotAPIError("project_deleting", "工程正在删除", status_code=409)
-        with db_manager.transaction():
-            if file_id is not None:
-                record = db_manager.get_file_by_uuid(file_id, project_id)
-            else:
-                record = db_manager.get_file(path, project_id)
-            if not record:
-                raise SoundBotAPIError("file_not_found", "工程中没有此音效", status_code=404)
-            previous = record.get_tags()
-            if mode == "add":
-                tags = list(dict.fromkeys([*previous, *tags]))
-            elif mode == "remove":
-                tags = [tag for tag in previous if tag not in tags]
-            if file_id is not None and tags == previous:
-                return {"success": True, "tags": tags, "job_id": None}
-            if file_id is not None and len(tags) > 500:
-                raise HTTPException(status_code=422, detail="标签总数不能超过 500")
-            if not db_manager.update_tags(record.path, tags, project_id, file_uuid=record.file_uuid):
-                raise HTTPException(status_code=500, detail="标签保存失败")
-            job_id = db_manager.create_job(project_id, "text_metadata_refresh", 1)
-        # Invalidate keyword and chat caches even if embedding is unavailable.
-        reset_ai_chat_service(project_id)
-        background_tasks.add_task(_refresh_file_tags, project_id, record.file_uuid, job_id)
-    return {"success": True, "message": "标签已更新", "tags": tags, "job_id": job_id}
-
-
-async def _refresh_file_tags(project_id: str, file_id: str, job_id: str) -> None:
-    """Refresh just the edited document, reading its latest tags under the writer lock."""
-    db = get_db_manager()
-    async with _get_project_index_lock(project_id):
-        try:
-            job = db.get_job(job_id)
-            record = db.get_file_by_uuid(file_id, project_id)
-            if not job or job["cancel_requested"] or not record or project_id in _projects_deleting:
-                db.update_job(job_id, state="cancelled", stage="cancelled")
-                return
-            db.update_job(job_id, state="running", stage="text_vector")
-            indexed = await _index_text_metadata_artifact(project_id, file_id, record, record.tags)
-            if not indexed:
-                raise RuntimeError("标签已保存，文本索引刷新失败，请检查嵌入模型")
-            db.upsert_index_manifest(
-                project_id, "text_vector", revision_increment=1,
-                **_manifest_update_values(_get_active_text_indexer(project_id).get_manifest()),
-            )
-            db.update_job(job_id, state="completed", stage="done", processed=1)
-        except Exception as exc:
-            db.update_job(
-                job_id, state="failed", stage="failed", error_code="text_index_failed",
-                error_message=str(exc),
-            )
+    if not get_db_manager().update_tags(path, tags, config.CURRENT_PROJECT_ID):
+        raise SoundBotAPIError("file_not_found", "素材不存在", status_code=404)
+    return {"success": True}
 
 
 @app.delete("/api/v1/db/file/{path:path}")
 async def delete_db_file(path: str):
-    """
-    从数据库删除文件记录
-
-    - **path**: URL 编码的文件路径
-    """
-    file_path = path
-
-    db_manager = get_db_manager()
-    current_project_id = getattr(config, 'CURRENT_PROJECT_ID', 'default')
-    if current_project_id in _projects_deleting:
-        raise SoundBotAPIError("project_deleting", "工程正在删除", status_code=409)
-    async with _get_project_index_lock(current_project_id):
-        record = db_manager.get_file(file_path, current_project_id)
-        if not record:
-            raise HTTPException(status_code=404, detail="文件不存在")
-        try:
-            await _run_model_work(
-                _get_active_audio_indexer(current_project_id).remove_audio,
-                file_path,
-                record.file_uuid,
-            )
-            await _run_model_work(
-                _get_active_text_indexer(current_project_id).remove,
-                file_id=record.file_uuid,
-            )
-        except Exception as exc:
-            db_manager.set_artifact_state(
-                current_project_id,
-                record.file_uuid,
-                "audio_vector",
-                "stale",
-                error_code="delete_sync_failed",
-                error_message=str(exc),
-            )
-            db_manager.set_artifact_state(
-                current_project_id,
-                record.file_uuid,
-                "text_vector",
-                "stale",
-                error_code="delete_sync_failed",
-                error_message=str(exc),
-            )
-            raise SoundBotAPIError(
-                "delete_sync_failed",
-                "向量删除未完成，文件记录已保留，可重试",
-                status_code=503,
-                retryable=True,
-            ) from exc
-
-        success = db_manager.delete_file(file_path, current_project_id)
-        if not success:
-            for kind in ("audio_vector", "text_vector"):
-                db_manager.set_artifact_state(
-                    current_project_id,
-                    record.file_uuid,
-                    kind,
-                    "stale",
-                    error_code="delete_metadata_failed",
-                    error_message="SQLite delete returned false after vector removal",
-                )
-            raise SoundBotAPIError(
-                "delete_metadata_failed",
-                "元数据删除失败；已删除的向量会由修复任务恢复",
-                status_code=503,
-                retryable=True,
-            )
-
-        for kind in ("audio_vector", "text_vector"):
-            db_manager.upsert_index_manifest(
-                current_project_id, kind, revision_increment=1
-            )
-        try:
-            await _get_project_searcher(current_project_id).clear_cache()
-        except Exception as exc:
-            logger.debug(f"清理搜索缓存失败: {exc}")
-    return {"success": True, "message": "文件已删除"}
+    db = get_db_manager()
+    project_id = config.CURRENT_PROJECT_ID
+    record = await asyncio.to_thread(db.get_file, path, project_id)
+    if not record:
+        raise SoundBotAPIError("file_not_found", "素材不存在", status_code=404)
+    await asyncio.to_thread(catalog.mutate_items, db, project_id, [record.file_uuid], "remove", None)
+    return {"success": True}
 
 
 @app.get("/api/v1/db/stats")
-async def get_db_stats():
+def get_db_stats():
     """
     获取数据库统计信息
     """
@@ -1985,322 +918,33 @@ async def get_db_stats():
 # ==================== 语义搜索 ====================
 
 
-def _get_project_searcher(project_id: str):
-    from core.search_engine import get_optimized_searcher_sync
-
-    db_manager = get_db_manager()
-    audio_manifest = db_manager.get_index_manifest(project_id, "audio_vector") or {}
-    text_manifest = db_manager.get_index_manifest(project_id, "text_vector") or {}
-    revision = int(audio_manifest.get("revision", 0)) + int(text_manifest.get("revision", 0))
-    fingerprint = "|".join(filter(None, (
-        audio_manifest.get("engine_fingerprint"),
-        text_manifest.get("engine_fingerprint"),
-    ))) or None
-    return get_optimized_searcher_sync(
-        project_id=project_id,
-        collection_name=audio_manifest.get("collection_name") or "audio_embeddings",
-        text_collection_name=text_manifest.get("collection_name")
-        or "text_metadata_embeddings",
-        index_revision=revision,
-        model_fingerprint=fingerprint,
-    )
-
 @app.post("/api/v1/search", response_model=schemas.SearchResponse)
 async def search_audio(request: schemas.SearchRequest):
-    """
-    语义搜索音频（同步版本，保持向后兼容）
-
-    - **query**: 自然语言查询（如"清脆的铃铛声"）
-    - **top_k**: 返回结果数量（默认 20）
-    - **threshold**: 相似度阈值（默认 0.15）
-    """
-    try:
-        project_id = request.project_id
-        db_manager = get_db_manager()
-        if not is_safe_project_id(project_id) or not db_manager.get_project(project_id):
-            raise SoundBotAPIError("project_not_found", "工程不存在", status_code=404)
-        searcher = _get_project_searcher(project_id)
-
-        filters = {}
-        if request.min_duration is not None:
-            filters["duration"] = {"$gte": request.min_duration}
-        if request.max_duration is not None:
-            if "duration" in filters:
-                filters["duration"]["$lte"] = request.max_duration
-            else:
-                filters["duration"] = {"$lte": request.max_duration}
-        if request.sample_rate is not None:
-            filters["sample_rate"] = request.sample_rate
-        if request.channels is not None:
-            filters["channels"] = request.channels
-        if request.format is not None:
-            filters["format"] = request.format
-
-        # 使用异步搜索但不推送进度
-        results, stats = await searcher.search_async(
-            query=request.query,
-            top_k=request.top_k,
-            min_similarity=request.threshold,
-            filters=filters if filters else None,
-            use_cache=True
-        )
-
-        logger.info(f"搜索 '{request.query}': 找到 {len(results)} 个结果, 耗时 {stats.get('duration', 0):.3f}s, 缓存命中: {stats.get('cache_hit', False)}")
-
-        # 转换为响应格式
-        search_results = []
-        for r in results:
-            # 使用 getattr 避免与 Python 内置 format 函数冲突
-            file_format = getattr(r, 'format', '') or ''
-            file_uuid = r.metadata.get("file_id")
-            if not file_uuid:
-                matched_record = db_manager.get_file(r.file_path, project_id)
-                file_uuid = matched_record.file_uuid if matched_record else None
-            audio_file = schemas.AudioFile(
-                id=file_uuid,
-                path=r.file_path,
-                filename=r.filename,
-                duration=r.duration,
-                sample_rate=r.metadata.get("sample_rate", 0),
-                channels=r.metadata.get("channels", 0),
-                format=file_format,
-                size=r.metadata.get("size", 0)
-            )
-            search_results.append(schemas.SearchResult(
-                audio_file=audio_file,
-                score=r.similarity,
-                distance=1.0 - r.similarity,
-                metadata={
-                    "project_id": project_id,
-                    "audio_score": r.metadata.get("audio_score", 0.0),
-                    "text_score": r.metadata.get("text_score", 0.0),
-                    "keyword_score": r.metadata.get("keyword_score", 0.0),
-                    "semantic_score": r.metadata.get("semantic_score", 0.0),
-                    "score_weights": r.metadata.get("score_weights", {}),
-                }
-            ))
-
-        # 分页处理
-        total = len(search_results)
-        page = request.page
-        page_size = request.page_size
-        start_idx = (page - 1) * page_size
-        end_idx = start_idx + page_size
-        paginated_results = search_results[start_idx:end_idx]
-        total_pages = (total + page_size - 1) // page_size
-
-        return schemas.SearchResponse(
-            query=request.query,
-            total=total,
-            page=page,
-            page_size=page_size,
-            total_pages=total_pages,
-            results=paginated_results
-        )
-
-    except SoundBotAPIError:
-        raise
-    except Exception as e:
-        import traceback
-        logger.error(f"搜索失败: {e}")
-        logger.error(f"搜索失败详细堆栈: {traceback.format_exc()}")
-        raise HTTPException(status_code=500, detail=str(e))
+    db = await asyncio.to_thread(_require_library, request.project_id)
+    payload = await asyncio.to_thread(
+        catalog.list_items, db, request.project_id,
+        query=request.query, audio_format=request.format, channels=request.channels,
+        sample_rate=request.sample_rate, min_duration=request.min_duration,
+        max_duration=request.max_duration, limit=request.page_size,
+        offset=(request.page - 1) * request.page_size, count=True
+    )
+    results = []
+    for item in payload["files"]:
+        score = min(1.0, abs(item["rank"]))
+        results.append(schemas.SearchResult(
+            audio_file=schemas.AudioFile(**item), score=score, distance=1.0-score,
+            metadata={"project_id": request.project_id, "keyword_score": score, "tags": item["tags"]},
+        ))
+    total = payload["total"]
+    return schemas.SearchResponse(query=request.query, total=total, page=request.page,
+                                  page_size=request.page_size, results=results,
+                                  total_pages=(total + request.page_size - 1) // request.page_size)
 
 
 @app.post("/api/v1/search/async")
-async def search_audio_async(
-    request: schemas.SearchRequest,
-    background_tasks: BackgroundTasks,
-    client_id: str = Query(default="default")
-):
-    """
-    异步语义搜索（带 WebSocket 进度推送）
+async def search_audio_async(request: schemas.SearchRequest, background_tasks: BackgroundTasks):
+    return await search_audio(request)
 
-    - **query**: 自然语言查询
-    - **top_k**: 返回结果数量
-    - **threshold**: 相似度阈值
-    - **client_id**: WebSocket 客户端标识
-
-    返回搜索任务ID，通过 WebSocket 接收进度和结果
-    """
-    try:
-        project_id = request.project_id
-        db_manager = get_db_manager()
-        if not is_safe_project_id(project_id) or not db_manager.get_project(project_id):
-            raise SoundBotAPIError(
-                "project_not_found",
-                "工程不存在",
-                status_code=404,
-                details={"project_id": project_id},
-            )
-        search_id = f"search_{int(time.time() * 1000)}"
-
-        # 后台执行搜索
-        background_tasks.add_task(
-            _search_task,
-            search_id=search_id,
-            query=request.query,
-            top_k=request.top_k,
-            min_similarity=request.threshold,
-            filters={
-                k: v for k, v in {
-                    "min_duration": request.min_duration,
-                    "max_duration": request.max_duration,
-                    "sample_rate": request.sample_rate,
-                    "channels": request.channels,
-                    "format": request.format
-                }.items() if v is not None
-            },
-            client_id=client_id,
-            project_id=project_id,
-        )
-
-        return {"search_id": search_id, "message": "搜索任务已启动"}
-
-    except SoundBotAPIError:
-        raise
-    except Exception as e:
-        logger.error(f"启动搜索任务失败: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-async def _search_task(
-    search_id: str,
-    query: str,
-    top_k: Optional[int],
-    min_similarity: Optional[float],
-    filters: Dict[str, Any],
-    client_id: str,
-    project_id: str,
-):
-    """
-    后台搜索任务（带 WebSocket 进度推送）
-    """
-    ws_manager = get_ws_manager()
-    searcher = _get_project_searcher(project_id)
-
-    # 构建过滤条件
-    where_clause = {}
-    if filters.get("min_duration") is not None:
-        where_clause["duration"] = {"$gte": filters["min_duration"]}
-    if filters.get("max_duration") is not None:
-        if "duration" in where_clause:
-            where_clause["duration"]["$lte"] = filters["max_duration"]
-        else:
-            where_clause["duration"] = {"$lte": filters["max_duration"]}
-    if filters.get("sample_rate") is not None:
-        where_clause["sample_rate"] = filters["sample_rate"]
-    if filters.get("channels") is not None:
-        where_clause["channels"] = filters["channels"]
-    if filters.get("format") is not None:
-        where_clause["format"] = filters["format"]
-
-    try:
-        # 定义进度回调
-        async def progress_callback(stage: str, progress: float):
-            await ws_manager.send_search_progress(
-                client_id=client_id,
-                search_id=search_id,
-                stage=stage,
-                progress=progress,
-                message=f"搜索阶段: {stage}"
-            )
-
-        # 执行搜索
-        results, stats = await searcher.search_async(
-            query=query,
-            top_k=top_k,
-            min_similarity=min_similarity,
-            filters=where_clause if where_clause else None,
-            use_cache=True,
-            progress_callback=progress_callback
-        )
-
-        # 发送完成消息
-        await ws_manager.send_search_complete(
-            client_id=client_id,
-            search_id=search_id,
-            results_count=len(results),
-            duration=stats.get("duration", 0),
-            cache_hit=stats.get("cache_hit", False)
-        )
-
-        # 发送搜索结果
-        search_results_data = []
-        for r in results:
-            file_uuid = r.metadata.get("file_id")
-            if not file_uuid:
-                record = get_db_manager().get_file(r.file_path, project_id)
-                file_uuid = record.file_uuid if record else None
-            search_results_data.append({
-                "file_id": file_uuid,
-                "path": r.file_path,
-                "filename": r.filename,
-                "duration": r.duration,
-                "format": r.format,
-                "similarity": r.similarity,
-                "metadata": r.metadata
-            })
-
-        await ws_manager.broadcast({
-            "type": "search_results",
-            "search_id": search_id,
-            "data": {
-                "query": query,
-                "total": len(results),
-                "results": search_results_data,
-                "stats": stats
-            }
-        }, client_id)
-
-        logger.info(f"异步搜索 '{query}' 完成: 找到 {len(results)} 个结果, 耗时 {stats.get('duration', 0):.3f}s")
-
-    except Exception as e:
-        logger.error(f"异步搜索失败: {e}")
-        await ws_manager.send_search_error(
-            client_id=client_id,
-            search_id=search_id,
-            error=str(e)
-        )
-
-
-@app.get("/api/v1/search/cache/stats")
-async def get_search_cache_stats():
-    """
-    获取搜索缓存统计信息
-    """
-    try:
-        project_id = getattr(config, 'CURRENT_PROJECT_ID', 'default')
-        searcher = _get_project_searcher(project_id)
-        stats = searcher.get_cache_stats()
-        return {
-            "status": "success",
-            "cache_stats": stats
-        }
-    except Exception as e:
-        logger.error(f"获取缓存统计失败: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@app.post("/api/v1/search/cache/clear")
-async def clear_search_cache():
-    """
-    清空搜索缓存
-    """
-    try:
-        project_id = getattr(config, 'CURRENT_PROJECT_ID', 'default')
-        searcher = _get_project_searcher(project_id)
-        await searcher.clear_cache()
-        return {
-            "status": "success",
-            "message": "搜索缓存已清空"
-        }
-    except Exception as e:
-        logger.error(f"清空缓存失败: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-# ==================== 音频波形 ====================
 
 @app.get("/api/waveform")
 async def get_waveform(path: str = Query(..., description="音频文件路径")):
@@ -2323,17 +967,19 @@ async def get_waveform(path: str = Query(..., description="音频文件路径"))
     return await _waveform_payload(path, current_project_id)
 
 
-async def _waveform_payload(file_path: str, project_id: str) -> Dict[str, Any]:
+async def _waveform_payload(file_path: str, project_id: str, *, cached_only: bool = False,
+                            background: bool = False) -> Dict[str, Any]:
     from core.audio_service import get_audio_service, AudioServiceError
 
     service = get_audio_service()
     db_manager = get_db_manager()
-    record = db_manager.get_file(file_path, project_id)
+    record = await asyncio.to_thread(db_manager.get_file, file_path, project_id)
+    work = _run_thumbnail_work if background else _run_audio_work
     try:
-        fingerprint = await _run_audio_work(service.fingerprint, file_path)
+        fingerprint = await work(service.fingerprint, file_path)
         cached_peaks = record.get_peaks() if record else None
         artifact = (
-            db_manager.get_artifact(project_id, record.file_uuid, "waveform")
+            await asyncio.to_thread(db_manager.get_artifact, project_id, record.file_uuid, "waveform")
             if record else None
         )
         if (
@@ -2363,53 +1009,60 @@ async def _waveform_payload(file_path: str, project_id: str) -> Dict[str, Any]:
                 "waveform_version": fingerprint.waveform_version,
             }
 
-        waveform = await _run_audio_work(service.waveform, file_path)
-        metadata = (
-            None if record else await _run_audio_work(service.probe, file_path)
-        )
-        if record:
-            source_changed = (
-                record.source_fingerprint != waveform.fingerprint.source_key
-            )
-            updated = db_manager.update_peaks(
-                file_path,
-                waveform.peaks,
-                project_id,
-                source_fingerprint=waveform.fingerprint.source_key,
-                waveform_fingerprint=waveform.fingerprint.key,
-                waveform_version=int(waveform.fingerprint.waveform_version),
-            )
-            if not updated:
-                raise SoundBotAPIError(
-                    "waveform_cache_update_failed",
-                    "波形已计算，但缓存状态更新失败",
-                    status_code=503,
-                    retryable=True,
+        if cached_only:
+            raise SoundBotAPIError("waveform_not_cached", "波形尚未生成", status_code=404)
+        key = (project_id, record.file_uuid if record else file_path, fingerprint.key)
+        pending = _waveform_requests.get(key)
+        if pending is None:
+            async def generate():
+                waveform = await work(service.waveform, file_path)
+                metadata = (
+                    None if record else await _run_audio_work(service.probe, file_path)
                 )
-            if source_changed:
-                from core.search_engine import reset_optimized_searcher
-                from core.ai_chat_service import reset_ai_chat_service
+                if record:
+                    updated = await asyncio.to_thread(
+                        db_manager.update_peaks,
+                        file_path,
+                        waveform.peaks,
+                        project_id,
+                        source_fingerprint=waveform.fingerprint.source_key,
+                        waveform_fingerprint=waveform.fingerprint.key,
+                        waveform_version=int(waveform.fingerprint.waveform_version),
+                    )
+                    if not updated:
+                        raise SoundBotAPIError(
+                            "waveform_cache_update_failed",
+                            "波形已计算，但缓存状态更新失败",
+                            status_code=503,
+                            retryable=True,
+                        )
+                return {
+                    "file_id": record.file_uuid if record else None,
+                    "peaks": waveform.peaks,
+                    "duration": waveform.duration,
+                    "sample_rate": waveform.sample_rate,
+                    "channels": record.channels if record else metadata.channels,
+                    "cached": False,
+                    "source_fingerprint": waveform.fingerprint.source_key,
+                    "waveform_version": waveform.fingerprint.waveform_version,
+                }
 
-                reset_optimized_searcher(project_id)
-                reset_ai_chat_service(project_id)
-                _schedule_project_reconcile(
-                    project_id,
-                    ("audio_vector", "text_vector"),
-                    reason="source_changed",
-                )
-        return {
-            "file_id": record.file_uuid if record else None,
-            "peaks": waveform.peaks,
-            "duration": waveform.duration,
-            "sample_rate": waveform.sample_rate,
-            "channels": record.channels if record else metadata.channels,
-            "cached": False,
-            "source_fingerprint": waveform.fingerprint.source_key,
-            "waveform_version": waveform.fingerprint.waveform_version,
-        }
+            pending = asyncio.create_task(generate())
+            _waveform_requests[key] = pending
+
+            def release(finished):
+                if _waveform_requests.get(key) is finished:
+                    _waveform_requests.pop(key)
+                if not finished.cancelled():
+                    finished.exception()
+
+            pending.add_done_callback(release)
+        payload = await asyncio.shield(pending)
+        return payload.copy()
     except AudioServiceError as exc:
         if record:
-            db_manager.set_artifact_state(
+            await asyncio.to_thread(
+                db_manager.set_artifact_state,
                 project_id,
                 record.file_uuid,
                 "waveform",
@@ -2429,10 +1082,49 @@ async def _waveform_payload(file_path: str, project_id: str) -> Dict[str, Any]:
 @app.get("/api/v1/files/{file_id}/waveform")
 async def get_file_waveform(file_id: str, project_id: Optional[str] = None):
     effective_project = project_id or getattr(config, 'CURRENT_PROJECT_ID', 'default')
-    record = get_db_manager().get_file_by_uuid(file_id, effective_project)
+    record = await asyncio.to_thread(get_db_manager().get_file_by_uuid, file_id, effective_project)
     if not record:
         raise SoundBotAPIError("file_not_found", "文件不存在", status_code=404)
     return await _waveform_payload(record.path, effective_project)
+
+
+async def _library_record(project_id: str, file_id: str):
+    def load():
+        return _require_library(project_id).get_file_by_uuid(file_id, project_id)
+
+    record = await asyncio.to_thread(load)
+    if not record:
+        raise SoundBotAPIError("file_not_found", "文件不存在", status_code=404)
+    return record
+
+
+@app.get("/api/v1/files/{file_id}/artwork")
+async def get_file_artwork(file_id: str, project_id: str):
+    from core.audio_service import AudioServiceError, get_audio_service
+
+    record = await _library_record(project_id, file_id)
+    try:
+        loop = asyncio.get_running_loop()
+        cover = await loop.run_in_executor(_artwork_executor, get_audio_service().artwork, record.path)
+    except AudioServiceError as exc:
+        raise SoundBotAPIError("artwork_unavailable", "无法读取封面", status_code=422) from exc
+    if cover:
+        info = json.dumps({"format": cover.format, "width": cover.width, "height": cover.height,
+                           "size": cover.size, "role": cover.role, "description": cover.description}, ensure_ascii=True)
+        return Response(cover.data, media_type=cover.mime,
+                        headers={"Cache-Control": "no-store", "X-SoundBot-Artwork": info})
+    return Response(status_code=204)
+
+
+@app.get("/api/v1/files/{file_id}/details")
+async def get_file_details(file_id: str, project_id: str):
+    from core.audio_service import AudioServiceError, get_audio_service
+
+    record = await _library_record(project_id, file_id)
+    try:
+        return await _run_audio_work(get_audio_service().details, record.path)
+    except AudioServiceError as exc:
+        raise SoundBotAPIError("metadata_unavailable", "无法读取源文件信息", status_code=422) from exc
 
 
 @app.post("/api/v1/waveforms/batch")
@@ -2442,7 +1134,7 @@ async def get_waveforms_batch(request: schemas.WaveformBatchRequest):
 
     async def load(file_id: str) -> Dict[str, Any]:
         async with semaphore:
-            record = get_db_manager().get_file_by_uuid(file_id, project_id)
+            record = await asyncio.to_thread(get_db_manager().get_file_by_uuid, file_id, project_id)
             if not record:
                 return {
                     "file_id": file_id,
@@ -2454,8 +1146,17 @@ async def get_waveforms_batch(request: schemas.WaveformBatchRequest):
                         "details": {},
                     },
                 }
+            if request.cached_only and not record.waveform_fingerprint:
+                return {"file_id": file_id, "ok": False, "error": {"code": "waveform_not_cached"}}
             try:
-                payload = await _waveform_payload(record.path, project_id)
+                payload = await _waveform_payload(record.path, project_id, cached_only=request.cached_only,
+                                                  background=True)
+                if request.points == 256:
+                    peaks = payload["peaks"]
+                    payload["peaks"] = [
+                        round(max(peaks[index * len(peaks) // 256:(index + 1) * len(peaks) // 256]), 4)
+                        for index in range(256)
+                    ]
                 return {"file_id": file_id, "ok": True, **payload}
             except SoundBotAPIError as exc:
                 return {"file_id": file_id, "ok": False, "error": exc.payload}
@@ -2470,7 +1171,7 @@ async def get_playback_source(file_id: str, project_id: Optional[str] = None):
     from core.audio_service import get_audio_service, AudioServiceError
 
     effective_project = project_id or getattr(config, 'CURRENT_PROJECT_ID', 'default')
-    record = get_db_manager().get_file_by_uuid(file_id, effective_project)
+    record = await asyncio.to_thread(get_db_manager().get_file_by_uuid, file_id, effective_project)
     if not record:
         raise SoundBotAPIError("file_not_found", "文件不存在", status_code=404)
     service = get_audio_service()
@@ -2526,603 +1227,66 @@ async def get_audio(file_path: str = PathParam(..., description="音频文件路
 
 # ==================== 索引状态 ====================
 
-async def _run_automatic_reconcile(
-    job_id: str,
-    project_id: str,
-    kinds: List[str],
-) -> None:
-    try:
-        await _repair_index_task(job_id, project_id, kinds, "resume")
-    finally:
-        current = _automatic_index_tasks.get(project_id)
-        if current and current.get("job_id") == job_id:
-            _automatic_index_tasks.pop(project_id, None)
-            followup = current.get("followup_kinds", set())
-            job = get_db_manager().get_job(job_id)
-            if followup and job and not job["cancel_requested"]:
-                _schedule_project_reconcile(
-                    project_id, sorted(followup), reason="model_ready"
-                )
-
-
-def _schedule_project_reconcile(
-    project_id: str,
-    kinds: Sequence[str],
-    *,
-    reason: str,
-) -> Optional[str]:
-    """Create one durable automatic reconcile job per project at a time."""
-    if _shutting_down or _startup_paused or project_id in _projects_deleting:
-        return None
-    db_manager = get_db_manager()
-    if not is_safe_project_id(project_id) or not db_manager.get_project(project_id):
-        return None
-    valid_kinds = [
-        kind for kind in dict.fromkeys(kinds)
-        if kind in {"waveform", "audio_vector", "text_vector"}
-    ]
-    if not valid_kinds:
-        return None
-    current = _automatic_index_tasks.get(project_id)
-    if current and not current["task"].done():
-        current.setdefault("followup_kinds", set()).update(
-            set(valid_kinds) - set(current["kinds"])
-        )
-        return str(current["job_id"])
-    total = db_manager.count_artifacts_for_work(project_id, valid_kinds)
-    if not total:
-        return None
-    job_id = db_manager.create_job(
-        project_id, f"index_auto_{reason}", total
-    )
-    task = asyncio.create_task(
-        _run_automatic_reconcile(job_id, project_id, valid_kinds),
-        name=f"soundbot-index-{project_id}-{reason}",
-    )
-    _automatic_index_tasks[project_id] = {
-        "job_id": job_id, "task": task, "kinds": valid_kinds,
-    }
-    return job_id
-
-
-def _schedule_waveform_reconcile() -> None:
-    """A missing/broken model must not prevent waveform recovery."""
-    if _shutting_down:
-        return
-    for project in get_db_manager().get_all_projects():
-        _schedule_project_reconcile(str(project["id"]), ("waveform",), reason="startup")
-
-
-def _schedule_model_ready_reconcile() -> None:
-    """Resume all unfinished artifacts after CLAP becomes available."""
-    if _shutting_down:
-        return
-    db_manager = get_db_manager()
-    for project in db_manager.get_all_projects():
-        project_id = str(project["id"])
-        _schedule_project_reconcile(
-            project_id,
-            ("waveform", "audio_vector", "text_vector"),
-            reason="model_ready",
-        )
-
 @app.get("/api/v1/index/status", response_model=schemas.IndexStatus)
-async def get_index_status():
-    """获取当前索引状态"""
-    try:
-        project_id = getattr(config, 'CURRENT_PROJECT_ID', 'default')
-        db_manager = get_db_manager()
-        artifacts = db_manager.get_artifact_counts(project_id)
-        audio_ready = artifacts["audio_vector"]["ready"]
-        return schemas.IndexStatus(
-            project_id=project_id,
-            total_files=db_manager.get_file_count(project_id),
-            indexed_files=audio_ready,
-            artifacts=artifacts,
-            manifests={
-                kind: db_manager.get_index_manifest(project_id, kind) or {}
-                for kind in ("audio_vector", "text_vector")
-            },
-        )
-    except Exception as e:
-        logger.error(f"获取索引状态失败: {e}")
-        return schemas.IndexStatus(total_files=0, indexed_files=0)
+def get_index_status():
+    total = get_db_manager().get_file_count(config.CURRENT_PROJECT_ID)
+    return schemas.IndexStatus(total_files=total, indexed_files=total)
 
 
 @app.get("/api/v1/projects/{project_id}/index/status")
 async def get_project_index_status(project_id: str):
-    db_manager = get_db_manager()
-    if not is_safe_project_id(project_id) or not db_manager.get_project(project_id):
-        raise SoundBotAPIError("project_not_found", "工程不存在", status_code=404)
-    if project_id in _projects_deleting:
-        raise SoundBotAPIError("project_deleting", "工程正在删除", status_code=409)
-    return {
-        "project_id": project_id,
-        "total_files": db_manager.get_file_count(project_id),
-        "artifacts": db_manager.get_artifact_counts(project_id),
-        "job": db_manager.get_index_job(project_id),
-        "manifests": {
-            kind: db_manager.get_index_manifest(project_id, kind) or {}
-            for kind in ("audio_vector", "text_vector")
-        },
-    }
+    db = await asyncio.to_thread(_require_library, project_id)
+    total, indexed, artifacts = await asyncio.gather(
+        asyncio.to_thread(db.get_file_count, project_id),
+        asyncio.to_thread(catalog.keyword_count, db, project_id),
+        asyncio.to_thread(db.get_artifact_counts, project_id),
+    )
+    return {"project_id": project_id, "total_files": total,
+            "keyword": {"available": True, "indexed": indexed}, "artifacts": artifacts}
 
 
-@app.post("/api/v1/projects/{project_id}/index/reconcile")
-async def reconcile_project_index(
-    project_id: str,
-    request: schemas.IndexActionRequest,
-    background_tasks: BackgroundTasks,
-):
-    return await _start_index_job(project_id, request.kinds, "reconcile", background_tasks)
+async def _run_library_maintenance(project_id, work, db, job_id):
+    async with _get_project_index_lock(project_id):
+        async with app.state.catalog_slots:
+            await asyncio.to_thread(work, db, job_id)
 
 
 @app.post("/api/v1/projects/{project_id}/index/rebuild")
-async def rebuild_project_index(
-    project_id: str,
-    request: schemas.IndexActionRequest,
-    background_tasks: BackgroundTasks,
-):
-    return await _start_index_job(project_id, request.kinds, "rebuild", background_tasks)
+async def rebuild_project_index(project_id: str, background_tasks: BackgroundTasks):
+    db = await asyncio.to_thread(_require_library, project_id)
+    job_id = await asyncio.to_thread(db.create_job, project_id, "keyword_rebuild")
+    background_tasks.add_task(_run_library_maintenance, project_id, catalog.rebuild_job, db, job_id)
+    return {"job_id": job_id, "state": "pending"}
 
 
-async def _start_index_job(
-    project_id: str,
-    kinds: List[str],
-    mode: str,
-    background_tasks: BackgroundTasks,
-) -> Dict[str, Any]:
-    db_manager = get_db_manager()
-    if not is_safe_project_id(project_id) or not db_manager.get_project(project_id):
-        raise SoundBotAPIError("project_not_found", "工程不存在", status_code=404)
-    if project_id in _projects_deleting:
-        raise SoundBotAPIError("project_deleting", "工程正在删除", status_code=409)
-    valid_kinds = [
-        kind for kind in dict.fromkeys(kinds)
-        if kind in {"waveform", "audio_vector", "text_vector"}
-    ]
-    if not valid_kinds:
-        raise SoundBotAPIError("invalid_index_kinds", "没有有效的索引类型")
-    if mode == "rebuild" and "waveform" in valid_kinds:
-        # Waveforms have no shadow store, so an explicit rebuild invalidates
-        # them immediately. Vector rebuilds keep the old active artifacts
-        # ready until a verified shadow is atomically activated.
-        db_manager.mark_project_artifacts(project_id, ["waveform"], "stale")
-    if mode == "rebuild":
-        total = 0
-        if "waveform" in valid_kinds:
-            total += db_manager.count_artifacts_for_work(project_id, ["waveform"])
-        for kind in ("audio_vector", "text_vector"):
-            if kind in valid_kinds:
-                total += db_manager.count_artifacts_for_work(
-                    project_id,
-                    [kind],
-                    states=("pending", "processing", "ready", "failed", "stale"),
-                )
-    else:
-        total = db_manager.count_artifacts_for_work(project_id, valid_kinds)
-    job_id = db_manager.create_job(project_id, f"index_{mode}", total)
-    background_tasks.add_task(
-        _repair_index_task, job_id, project_id, valid_kinds, mode
-    )
-    return {
-        "job_id": job_id,
-        "project_id": project_id,
-        "state": "pending",
-        "mode": mode,
-        "kinds": valid_kinds,
-        "total": total,
-    }
+@app.post("/api/v1/projects/{project_id}/catalog/refresh-metadata")
+async def refresh_library_metadata(project_id: str, background_tasks: BackgroundTasks):
+    db = await asyncio.to_thread(_require_library, project_id)
+    job_id = await asyncio.to_thread(db.create_job, project_id, "metadata_refresh")
+    background_tasks.add_task(_run_library_maintenance, project_id, catalog.refresh_metadata_job, db, job_id)
+    return {"job_id": job_id, "state": "pending"}
 
-
-async def _repair_index_task(
-    job_id: str,
-    project_id: str,
-    kinds: List[str],
-    mode: str,
-) -> None:
-    if project_id in _projects_deleting:
-        get_db_manager().update_job(
-            job_id, state="cancelled", stage="project_deleting"
-        )
-        return
-    async with _get_project_index_lock(project_id):
-        if project_id in _projects_deleting or not get_db_manager().get_project(project_id):
-            get_db_manager().update_job(
-                job_id, state="cancelled", stage="project_deleting"
-            )
-            return
-        await _repair_index_task_locked(job_id, project_id, kinds, mode)
-
-
-async def _repair_index_task_locked(
-    job_id: str,
-    project_id: str,
-    kinds: List[str],
-    mode: str,
-) -> None:
-    from core.audio_service import get_audio_service, AudioServiceError
-    from core.index_lifecycle import (
-        activate_verified_shadows,
-        create_shadow_indexer,
-    )
-    from core.search_engine import reset_optimized_searcher
-    from core.ai_chat_service import reset_ai_chat_service
-
-    db_manager = get_db_manager()
-    service = get_audio_service()
-    folder_context = _load_logical_folder_context(project_id)
-    db_manager.update_job(job_id, state="running", stage="reconciling")
-    try:
-        job = db_manager.get_job(job_id)
-        if _shutting_down or (job and job["cancel_requested"]):
-            db_manager.update_job(job_id, state="cancelled", stage="cancelled")
-            return
-        vector_targets: Dict[str, Any] = {}
-        shadow_kinds = set()
-        if "audio_vector" in kinds:
-            active_audio = await _run_model_work(_get_active_audio_indexer, project_id)
-            audio_manifest = await _run_model_work(active_audio.get_manifest)
-            needs_shadow = mode == "rebuild" or audio_manifest.get("needs_rebuild")
-            if needs_shadow and mode == "resume":
-                raise RuntimeError("Audio engine mismatch; explicit index rebuild required")
-            if needs_shadow:
-                shadow_kinds.add("audio_vector")
-                vector_targets["audio_vector"] = create_shadow_indexer(
-                    project_id, "audio_vector", job_id
-                )
-            else:
-                vector_targets["audio_vector"] = active_audio
-        if "text_vector" in kinds:
-            active_text = await _run_model_work(_get_active_text_indexer, project_id)
-            text_manifest = await _run_model_work(active_text.get_manifest)
-            needs_shadow = mode == "rebuild" or text_manifest.get("needs_rebuild")
-            if needs_shadow and mode == "resume":
-                raise RuntimeError("Text engine mismatch; explicit index rebuild required")
-            if needs_shadow:
-                shadow_kinds.add("text_vector")
-                vector_targets["text_vector"] = create_shadow_indexer(
-                    project_id, "text_vector", job_id
-                )
-            else:
-                vector_targets["text_vector"] = active_text
-
-        # Startup trusts durable artifact states. Deep Chroma orphan repair is
-        # reserved for the explicit reconcile endpoint, not every restart.
-        if mode == "reconcile":
-            expected = db_manager.get_vector_reconcile_records(project_id)
-            for kind, indexer in vector_targets.items():
-                if kind in shadow_kinds:
-                    continue
-                reconciliation = await _run_model_work(
-                    indexer.reconcile, expected, remove_orphans=True
-                )
-                for file_id in (
-                    reconciliation.get("missing", [])
-                    + reconciliation.get("stale", [])
-                ):
-                    db_manager.set_artifact_state(project_id, file_id, kind, "stale")
-
-        direct_kinds = [kind for kind in kinds if kind not in shadow_kinds]
-        work_groups = [(direct_kinds, ("pending", "failed", "stale"))]
-        # A shadow must be a complete snapshot of all currently indexable
-        # records, including rows whose old active vectors remain ready.
-        # Reading ready rows here does not mutate their online artifact state.
-        for kind in sorted(shadow_kinds):
-            work_groups.append(([kind], ("pending", "processing", "ready", "failed", "stale")))
-        total = sum(
-            db_manager.count_artifacts_for_work(project_id, group, states)
-            for group, states in work_groups
-        )
-        work = (
-            artifact for group, states in work_groups
-            for artifact in db_manager.iter_artifacts_for_work(project_id, group, states)
-        )
-        db_manager.update_job(job_id, total=total, processed=0, stage="processing")
-        shadow_success: Dict[str, List[str]] = {
-            kind: [] for kind in shadow_kinds
-        }
-        shadow_outcomes: Dict[str, Dict[str, Dict[str, Any]]] = {
-            kind: {} for kind in shadow_kinds
-        }
-        shadow_candidate_counts = {
-            kind: db_manager.count_artifacts_for_work(
-                project_id, [kind], ("pending", "processing", "ready", "failed", "stale")
-            )
-            for kind in shadow_kinds
-        }
-        failures: Dict[str, int] = {kind: 0 for kind in kinds}
-        if mode == "resume":
-            from core.index_resume import resume_artifacts
-
-            failures, cancelled = await resume_artifacts(
-                db_manager, project_id, job_id, kinds, vector_targets, service,
-                run_audio=_run_audio_work, run_model=_run_model_work,
-                build_text=lambda row: _build_text_metadata_payload(
-                    project_id, row["file_uuid"], row, tags=row["tags"],
-                    source_fingerprint=row["source_fingerprint"], folder_context=folder_context,
-                ),
-                model_available=is_embedder_available,
-                shutting_down=lambda: _shutting_down,
-            )
-            if cancelled:
-                return
-            work = ()
-        metadata_cache = {}
-        for index, artifact in enumerate(work):
-            job = db_manager.get_job(job_id)
-            if _shutting_down or (job and job["cancel_requested"]):
-                db_manager.update_job(
-                    job_id, state="cancelled", stage="cancelled", processed=index
-                )
-                return
-            kind = artifact["kind"]
-            file_uuid = artifact["file_uuid"]
-            is_shadow = kind in shadow_kinds
-            if not is_shadow:
-                # A waveform request can finish a row after its page was read.
-                if not db_manager.claim_artifact_for_work(project_id, file_uuid, kind):
-                    db_manager.update_job(job_id, processed=index + 1, stage=kind)
-                    continue
-            try:
-                from core.audio_metadata import metadata_missing, probe_metadata
-
-                if metadata_missing(artifact):
-                    # Pages contain copies of all three artifacts. Cache the
-                    # probe for this file so audio/text see it before waveform.
-                    if file_uuid not in metadata_cache:
-                        metadata_cache = {file_uuid: await _run_audio_work(
-                            probe_metadata, service, artifact["path"]
-                        )}
-                        db_manager.update_audio_metadata(project_id, file_uuid, metadata_cache[file_uuid])
-                    artifact.update(metadata_cache[file_uuid].to_dict())
-                if kind == "waveform":
-                    waveform = await _run_audio_work(service.waveform, artifact["path"])
-                    saved = db_manager.update_peaks(
-                        artifact["path"],
-                        waveform.peaks,
-                        project_id,
-                        source_fingerprint=waveform.fingerprint.source_key,
-                        waveform_fingerprint=waveform.fingerprint.key,
-                        waveform_version=int(waveform.fingerprint.waveform_version),
-                    )
-                    if not saved:
-                        raise RuntimeError("waveform could not be persisted")
-                elif kind == "audio_vector":
-                    if not is_embedder_available():
-                        outcome = {
-                            "state": "pending",
-                            "error_code": "model_unavailable",
-                            "error_message": "CLAP model is not installed or ready",
-                            "permanent": False,
-                        }
-                        if is_shadow:
-                            shadow_outcomes[kind][file_uuid] = outcome
-                        else:
-                            db_manager.set_artifact_state(
-                                project_id, file_uuid, kind, "pending",
-                                error_code=outcome["error_code"],
-                                error_message=outcome["error_message"],
-                            )
-                        failures[kind] += 1
-                        continue
-                    indexed = await _run_model_work(
-                        vector_targets[kind].add_single_audio,
-                        artifact["path"],
-                        {
-                            "file_id": file_uuid,
-                            "filename": artifact["filename"],
-                            "duration": artifact["duration"],
-                            "sample_rate": artifact["sample_rate"],
-                            "channels": artifact["channels"],
-                            "size": artifact["file_size"],
-                            "tags": artifact["tags"],
-                            "project_id": project_id,
-                        },
-                    )
-                    if not indexed:
-                        raise RuntimeError("CLAP indexer returned false")
-                    if is_shadow:
-                        shadow_success[kind].append(file_uuid)
-                    else:
-                        db_manager.set_artifact_state(
-                            project_id, file_uuid, kind, "ready",
-                            source_fingerprint=artifact["source_fingerprint"],
-                        )
-                else:
-                    metadata = _build_text_metadata_payload(
-                        project_id,
-                        file_uuid,
-                        artifact,
-                        tags=artifact["tags"],
-                        source_fingerprint=artifact["source_fingerprint"],
-                        folder_context=folder_context,
-                    )
-                    result = await vector_targets[kind].upsert_metadata([metadata])
-                    if result.get("indexed", 0) != 1:
-                        raise RuntimeError("metadata embedding returned no vector")
-                    if is_shadow:
-                        shadow_success[kind].append(file_uuid)
-                    else:
-                        db_manager.set_artifact_state(
-                            project_id, file_uuid, kind, "ready",
-                            source_fingerprint=artifact["source_fingerprint"],
-                            engine_fingerprint=result.get("fingerprint"),
-                        )
-            except AudioServiceError as exc:
-                failures[kind] += 1
-                if is_shadow:
-                    shadow_outcomes[kind][file_uuid] = {
-                        "state": "failed",
-                        "error_code": exc.code,
-                        "error_message": exc.message,
-                        "permanent": not exc.retryable,
-                    }
-                else:
-                    db_manager.set_artifact_state(
-                        project_id, file_uuid, kind, "failed",
-                        error_code=exc.code, error_message=exc.message,
-                    )
-            except Exception as exc:
-                failures[kind] += 1
-                if is_shadow:
-                    permanent_codes = {
-                        "audio_probe_failed",
-                        "audio_decode_failed",
-                        "unsupported_audio_format",
-                    }
-                    shadow_outcomes[kind][file_uuid] = {
-                        "state": "failed",
-                        "error_code": f"{kind}_failed",
-                        "error_message": str(exc),
-                        "permanent": bool(
-                            kind == "audio_vector"
-                            and artifact.get("error_code") in permanent_codes
-                        ),
-                    }
-                else:
-                    db_manager.set_artifact_state(
-                        project_id, file_uuid, kind, "failed",
-                        error_code=f"{kind}_failed", error_message=str(exc),
-                    )
-            finally:
-                db_manager.update_job(job_id, processed=index + 1, stage=kind)
-
-        if shadow_kinds:
-            eligible: Dict[str, Any] = {}
-            for kind in shadow_kinds:
-                success_count = len(set(shadow_success.get(kind, [])))
-                outcomes = shadow_outcomes.get(kind, {})
-                candidate_count = shadow_candidate_counts.get(kind, 0)
-                all_permanently_excluded = bool(
-                    candidate_count > 0
-                    and len(outcomes) == candidate_count
-                    and all(
-                        outcome.get("state") == "failed"
-                        and outcome.get("permanent")
-                        for outcome in outcomes.values()
-                    )
-                )
-                # At least one valid vector proves the target engine works.
-                # An empty project or a library consisting solely of known
-                # permanently unindexable audio may also activate an empty
-                # verified shadow. A total transient/provider failure may not.
-                if success_count > 0 or candidate_count == 0 or all_permanently_excluded:
-                    eligible[kind] = vector_targets[kind]
-            if eligible:
-                activate_verified_shadows(
-                    db_manager,
-                    project_id,
-                    eligible,
-                    {
-                        kind: len(set(shadow_success.get(kind, [])))
-                        for kind in eligible
-                    },
-                )
-                for kind in eligible:
-                    engine_fingerprint = eligible[kind].get_manifest().get(
-                        "engine_fingerprint"
-                    )
-                    for file_id in shadow_success[kind]:
-                        record = db_manager.get_file_by_uuid(file_id, project_id)
-                        db_manager.set_artifact_state(
-                            project_id,
-                            file_id,
-                            kind,
-                            "ready",
-                            source_fingerprint=(record.source_fingerprint if record else None),
-                            engine_fingerprint=engine_fingerprint,
-                        )
-                    for file_id, outcome in shadow_outcomes.get(kind, {}).items():
-                        record = db_manager.get_file_by_uuid(file_id, project_id)
-                        db_manager.set_artifact_state(
-                            project_id,
-                            file_id,
-                            kind,
-                            outcome["state"],
-                            source_fingerprint=(record.source_fingerprint if record else None),
-                            error_code=outcome.get("error_code"),
-                            error_message=outcome.get("error_message"),
-                        )
-            for kind, indexer in vector_targets.items():
-                if kind not in shadow_kinds:
-                    db_manager.upsert_index_manifest(
-                        project_id,
-                        kind,
-                        **_manifest_update_values(indexer.get_manifest()),
-                        revision_increment=1,
-                    )
-                    continue
-                if kind in eligible:
-                    continue
-                db_manager.upsert_index_manifest(
-                    project_id, kind, state="rebuild_failed"
-                )
-        else:
-            for kind, indexer in vector_targets.items():
-                db_manager.upsert_index_manifest(
-                    project_id,
-                    kind,
-                    **_manifest_update_values(indexer.get_manifest()),
-                    revision_increment=1,
-                )
-
-        reset_optimized_searcher(project_id)
-        reset_ai_chat_service(project_id)
-        total_failures = sum(failures.values())
-        if total_failures:
-            db_manager.update_job(
-                job_id,
-                state="failed",
-                stage="done_with_errors",
-                error_code="index_items_failed",
-                error_message=f"{total_failures} artifact(s) failed or remain pending",
-            )
-        else:
-            db_manager.update_job(job_id, state="completed", stage="done")
-    except Exception as exc:
-        logger.exception(f"索引修复任务失败: {exc}")
-        db_manager.update_job(
-            job_id, state="failed", stage="failed",
-            error_code="index_job_failed", error_message=str(exc),
-        )
-
-
-# ==================== 文件列表 ====================
 
 @app.get("/api/v1/files")
-async def get_indexed_files(
+def get_indexed_files(
     project_id: Optional[str] = None,
     limit: int = Query(default=200, ge=1, le=500),
     cursor: Optional[int] = Query(default=None, ge=1),
-    folder: Optional[str] = None,
-    after: Optional[str] = None,
 ):
-    """获取工程内的分页元数据，波形按可见项另行加载。
-
-    传入 folder 时按路径顺序返回该文件夹（含子文件夹）的文件，用 after 翻页。
-    """
+    """获取工程内的分页元数据，波形按可见项另行加载。"""
     try:
         effective_project = project_id or getattr(config, 'CURRENT_PROJECT_ID', 'default')
         db_manager = get_db_manager()
         if not is_safe_project_id(effective_project) or not db_manager.get_project(effective_project):
             raise SoundBotAPIError("project_not_found", "工程不存在", status_code=404)
-        if folder:
-            files, next_cursor = db_manager.get_folder_files_page(
-                effective_project, folder, limit=limit, after=after
-            )
-            # Counting a large folder takes seconds; the folder tree has the count.
-            total = None
-        else:
-            files, next_cursor = db_manager.get_files_cursor_page(
-                effective_project, limit=limit, before_id=cursor
-            )
-            total = db_manager.get_file_count(effective_project)
+        files, next_cursor = db_manager.get_files_cursor_page(
+            effective_project, limit=limit, before_id=cursor
+        )
         for item in files:
             item["size"] = item.pop("file_size")
         return {
             "project_id": effective_project,
-            "total": total,
+            "total": db_manager.get_file_count(effective_project),
             "files": files,
             "next_cursor": next_cursor,
         }
@@ -3133,426 +1297,13 @@ async def get_indexed_files(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-# ==================== 音频裁切 ====================
-
-def _render_audio_edit(
-    source_file: Path,
-    output_path: Path,
-    *,
-    start: float = 0.0,
-    end: Optional[float] = None,
-    fade_in: float = 0.0,
-    fade_out: float = 0.0,
-) -> Dict[str, Any]:
-    """Decode once through AudioService and atomically export a PCM WAV."""
-    import numpy as np
-    from core.audio_service import get_audio_service, AudioServiceError
-
-    service = get_audio_service()
-    decoded = service.decode(source_file, mono=False)
-    total_frames = int(decoded.samples.shape[0])
-    start_frame = max(0, int(float(start) * decoded.sample_rate))
-    end_frame = (
-        total_frames
-        if end is None
-        else min(total_frames, int(float(end) * decoded.sample_rate))
-    )
-    if start_frame >= total_frames or end_frame <= start_frame:
-        raise AudioServiceError(
-            "invalid_clip_range",
-            "裁切范围超出音频时长",
-            details={"start": start, "end": end, "duration": decoded.duration},
-        )
-    samples = np.array(decoded.samples[start_frame:end_frame], copy=True)
-    frame_count = int(samples.shape[0])
-    fade_in_frames = min(frame_count, max(0, int(float(fade_in) * decoded.sample_rate)))
-    fade_out_frames = min(frame_count, max(0, int(float(fade_out) * decoded.sample_rate)))
-    if fade_in_frames:
-        samples[:fade_in_frames] *= np.linspace(
-            0.0, 1.0, fade_in_frames, dtype=np.float32
-        )[:, None]
-    if fade_out_frames:
-        samples[-fade_out_frames:] *= np.linspace(
-            1.0, 0.0, fade_out_frames, dtype=np.float32
-        )[:, None]
-    exported = service.export_wav(output_path, samples, decoded.sample_rate)
-    return {
-        "path": exported,
-        "duration": float(frame_count / decoded.sample_rate),
-    }
-
-
-def _raise_audio_edit_error(exc: Exception) -> None:
-    from core.audio_service import AudioServiceError
-
-    if isinstance(exc, AudioServiceError):
-        raise SoundBotAPIError(
-            exc.code,
-            exc.message,
-            status_code=400 if exc.code == "invalid_clip_range" else 422,
-            retryable=exc.retryable,
-            details=exc.details,
-        )
-    raise exc
-
-@app.post("/api/export/clip", response_model=schemas.ClipResponse)
-async def export_clip(request: schemas.ClipRequest):
-    """
-    裁切音频片段
-
-    - **path**: 源音频文件路径
-    - **start**: 裁切起始时间（秒）
-    - **end**: 裁切结束时间（秒）
-    - **output**: 输出文件路径（可选，默认在原文件同目录添加 _clip 后缀）
-    - **temp_file**: 是否创建临时文件（用于拖拽导出，会在系统临时目录创建）
-    """
-    logger.info(f"[裁切请求] path={request.path}, start={request.start}, end={request.end}, temp_file={request.temp_file}")
-
-    source_file = config.validate_audio_path(request.path)
-
-    if request.start >= request.end:
-        raise HTTPException(status_code=400, detail="起始时间必须小于结束时间")
-
-    try:
-        if request.temp_file:
-            import uuid
-            temp_name = f"clip_{int(time.time())}_{uuid.uuid4().hex[:8]}.wav"
-            output_path = Path(config.get_temp_clip_dir()) / temp_name
-        elif request.output:
-            if not validate_path(request.output):
-                raise HTTPException(status_code=400, detail="输出路径包含非法字符")
-            output_path = Path(request.output)
-        else:
-            output_path = source_file.parent / f"{source_file.stem}_clip.wav"
-        result = await _run_audio_work(
-            _render_audio_edit,
-            source_file,
-            output_path,
-            start=request.start,
-            end=request.end,
-        )
-
-        return schemas.ClipResponse(
-            success=True,
-            output_path=str(result["path"]),
-            duration=result["duration"],
-            message=f"成功裁切 {request.start:.2f}s - {request.end:.2f}s"
-        )
-    except (HTTPException, SoundBotAPIError):
-        raise
-    except Exception as e:
-        logger.error(f"裁切失败: {e}")
-        _raise_audio_edit_error(e)
-
-
-# ==================== 删除临时文件 ====================
-
-@app.delete("/api/temp/{file_path:path}")
-async def delete_temp_file(file_path: str):
-    """
-    删除临时文件
-
-    - **file_path**: 临时文件路径（URL编码）
-    """
-    import os
-
-    try:
-        # 安全检查：确保文件在临时目录内
-        abs_path = Path(file_path).resolve()
-        temp_dir_path = Path(config.get_temp_clip_dir()).resolve()
-        try:
-            abs_path.relative_to(temp_dir_path)
-        except ValueError:
-            raise HTTPException(status_code=400, detail="只能删除临时目录中的文件")
-
-        # 删除文件
-        if abs_path.exists():
-            abs_path.unlink()
-            return {"success": True, "message": f"已删除临时文件: {abs_path.name}"}
-        else:
-            return {"success": True, "message": "文件不存在"}
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"删除临时文件失败: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-# ==================== 音频淡入淡出 ====================
-
-@app.post("/api/audio/fade", response_model=schemas.FadeResponse)
-async def audio_fade(request: schemas.FadeRequest):
-    """
-    音频淡入淡出
-    
-    - **path**: 音频文件路径
-    - **fade_in**: 淡入时长（秒）
-    - **fade_out**: 淡出时长（秒）
-    - **output**: 输出文件路径（可选，默认在原文件同目录添加 _fade 后缀）
-    """
-    source_file = config.validate_audio_path(request.path)
-    
-    try:
-        if request.output:
-            if not validate_path(request.output):
-                raise HTTPException(status_code=400, detail="输出路径包含非法字符")
-            output_path = Path(request.output)
-        else:
-            output_path = source_file.parent / f"{source_file.stem}_fade.wav"
-        result = await _run_audio_work(
-            _render_audio_edit,
-            source_file,
-            output_path,
-            fade_in=request.fade_in,
-            fade_out=request.fade_out,
-        )
-        
-        return schemas.FadeResponse(
-            success=True,
-            output_path=str(result["path"]),
-            message=f"淡入: {request.fade_in}s, 淡出: {request.fade_out}s"
-        )
-    except (HTTPException, SoundBotAPIError):
-        raise
-    except Exception as e:
-        logger.error(f"淡入淡出处理失败: {e}")
-        _raise_audio_edit_error(e)
-
-
-# ==================== 裁切并淡入淡出 ====================
-
-@app.post("/api/export/clip_with_fade", response_model=schemas.ClipResponse)
-async def export_clip_with_fade(request: schemas.ClipWithFadeRequest):
-    """
-    裁切音频片段并应用淡入淡出
-
-    - **path**: 源音频文件路径
-    - **start**: 裁切起始时间（秒）
-    - **end**: 裁切结束时间（秒）
-    - **fade_in**: 淡入时长（秒）
-    - **fade_out**: 淡出时长（秒）
-    - **temp_file**: 是否创建临时文件
-    """
-    import uuid
-
-    source_file = config.validate_audio_path(request.path)
-
-    if request.start >= request.end:
-        raise HTTPException(status_code=400, detail="起始时间必须小于结束时间")
-
-    try:
-        if request.temp_file:
-            temp_name = f"clip_fade_{int(time.time())}_{uuid.uuid4().hex[:8]}.wav"
-            output_path = Path(config.get_temp_clip_dir()) / temp_name
-        else:
-            output_path = source_file.parent / f"{source_file.stem}_clip_fade.wav"
-        result = await _run_audio_work(
-            _render_audio_edit,
-            source_file,
-            output_path,
-            start=request.start,
-            end=request.end,
-            fade_in=request.fade_in,
-            fade_out=request.fade_out,
-        )
-
-        return schemas.ClipResponse(
-            success=True,
-            output_path=str(result["path"]),
-            duration=result["duration"],
-            message=f"裁切 {request.start:.2f}s - {request.end:.2f}s, 淡入 {request.fade_in}s, 淡出 {request.fade_out}s"
-        )
-    except (HTTPException, SoundBotAPIError):
-        raise
-    except Exception as e:
-        logger.error(f"裁切并淡入淡出失败: {e}")
-        _raise_audio_edit_error(e)
-
-
-# ==================== 验证临时文件 ====================
-
-@app.get("/api/clip/verify")
-async def verify_clip(file_path: str = Query(..., description="临时文件路径")):
-    """
-    验证临时文件是否存在
-
-    - **file_path**: 临时文件路径（URL编码）
-    """
-    abs_path = Path(file_path).resolve()
-    temp_dir_path = Path(config.get_temp_clip_dir()).resolve()
-    try:
-        abs_path.relative_to(temp_dir_path)
-    except ValueError:
-        raise HTTPException(status_code=400, detail="只能验证临时目录中的文件")
-
-    exists = abs_path.exists() and abs_path.is_file()
-
-    return {
-        "exists": exists,
-        "path": str(abs_path),
-        "size": abs_path.stat().st_size if exists else 0
-    }
-
-
-# ==================== 临时文件路径配置 ====================
-
-@app.get("/api/v1/config/temp-dir", response_model=schemas.TempDirResponse)
-async def get_temp_dir():
-    """
-    获取当前临时文件存放目录
-    """
-    return schemas.TempDirResponse(
-        temp_dir=config.get_temp_clip_dir(),
-        default_dir=config.DEFAULT_TEMP_CLIP_DIR
-    )
-
-
-@app.post("/api/v1/config/temp-dir", response_model=schemas.TempDirResponse)
-async def set_temp_dir(request: schemas.TempDirRequest):
-    """
-    设置临时文件存放目录
-    
-    - **temp_dir**: 新的临时文件目录路径
-    """
-    import json
-    
-    new_dir = request.temp_dir
-    
-    # 验证路径安全性，防止路径遍历攻击
-    if not validate_path(new_dir):
-        raise HTTPException(status_code=400, detail="路径包含非法字符")
-    
-    # 验证路径是否存在
-    if not os.path.exists(new_dir):
-        raise HTTPException(status_code=400, detail="指定的目录不存在")
-    
-    if not os.path.isdir(new_dir):
-        raise HTTPException(status_code=400, detail="指定的路径不是目录")
-    
-    # 保存到用户数据目录；config.get_temp_clip_dir() 也从这里读取
-    config_path = config.get_user_data_dir() / "user_config.json"
-    
-    try:
-        # 确保配置目录存在
-        config_path.parent.mkdir(parents=True, exist_ok=True)
-        
-        # 读取现有配置或创建新配置
-        if config_path.exists():
-            with config_path.open('r', encoding='utf-8') as f:
-                current_config = json.load(f)
-        else:
-            current_config = {}
-        
-        # 更新临时文件目录
-        current_config['tempClipDir'] = new_dir
-        
-        # 保存配置
-        with config_path.open('w', encoding='utf-8') as f:
-            json.dump(current_config, f, ensure_ascii=False, indent=2)
-
-        config.TEMP_CLIP_DIR = config.get_temp_clip_dir()
-        
-        logger.info(f"临时文件目录已更新: {new_dir}")
-        
-        return schemas.TempDirResponse(
-            temp_dir=new_dir,
-            default_dir=config.DEFAULT_TEMP_CLIP_DIR,
-            message="临时文件目录设置成功"
-        )
-        
-    except Exception as e:
-        logger.error(f"设置临时文件目录失败: {e}")
-        raise HTTPException(status_code=500, detail=f"设置失败: {str(e)}")
-
-
-@app.get("/api/v1/disk-space")
-async def get_disk_space():
-    """
-    获取临时文件目录所在磁盘的空间信息
-    """
-    try:
-        import shutil
-        temp_dir = config.get_temp_clip_dir()
-        
-        # 获取磁盘使用情况
-        usage = shutil.disk_usage(temp_dir)
-        
-        return {
-            "success": True,
-            "path": temp_dir,
-            "total_bytes": usage.total,
-            "used_bytes": usage.used,
-            "free_bytes": usage.free
-        }
-    except Exception as e:
-        logger.error(f"获取磁盘空间失败: {e}")
-        raise HTTPException(status_code=500, detail=f"获取磁盘空间失败: {str(e)}")
-
-
-@app.post("/api/v1/temp-clips/clear")
-async def clear_temp_clips():
-    """
-    清理所有临时裁切文件
-    """
-    try:
-        temp_dir = config.get_temp_clip_dir()
-        
-        if not os.path.exists(temp_dir):
-            return {
-                "success": True,
-                "deleted_count": 0,
-                "freed_space": 0,
-                "message": "临时文件目录不存在"
-            }
-        
-        deleted_count = 0
-        freed_space = 0
-        
-        # 遍历并删除所有文件
-        for item in os.listdir(temp_dir):
-            item_path = os.path.join(temp_dir, item)
-            try:
-                if os.path.isfile(item_path):
-                    file_size = os.path.getsize(item_path)
-                    os.remove(item_path)
-                    deleted_count += 1
-                    freed_space += file_size
-                elif os.path.isdir(item_path):
-                    # 递归删除子目录
-                    import shutil
-                    dir_size = sum(os.path.getsize(os.path.join(dirpath, filename)) 
-                                  for dirpath, dirnames, filenames in os.walk(item_path) 
-                                  for filename in filenames)
-                    shutil.rmtree(item_path)
-                    deleted_count += 1
-                    freed_space += dir_size
-            except Exception as e:
-                logger.warning(f"删除文件失败 {item_path}: {e}")
-        
-        logger.info(f"清理临时文件完成: 删除 {deleted_count} 项, 释放 {freed_space} 字节")
-        
-        return {
-            "success": True,
-            "deleted_count": deleted_count,
-            "freed_space": freed_space,
-            "message": f"已清理 {deleted_count} 个文件，释放 {freed_space / (1024*1024):.2f} MB"
-        }
-    except Exception as e:
-        logger.error(f"清理临时文件失败: {e}")
-        raise HTTPException(status_code=500, detail=f"清理失败: {str(e)}")
-
-
-# ==================== 工程管理 API ====================
-
 @app.post("/api/v1/projects")
-async def create_project(request: schemas.CreateProjectRequest):
+def create_project(request: schemas.CreateProjectRequest):
     """
     创建新工程
 
     - **name**: 工程名称
     - **description**: 工程描述
-    - **temp_dir**: 工程特定的临时文件目录
     """
     try:
         import uuid
@@ -3563,7 +1314,6 @@ async def create_project(request: schemas.CreateProjectRequest):
             project_id=project_id,
             name=request.name,
             description=request.description,
-            temp_dir=request.temp_dir
         )
 
         if not success:
@@ -3582,7 +1332,7 @@ async def create_project(request: schemas.CreateProjectRequest):
 
 
 @app.get("/api/v1/projects")
-async def get_all_projects():
+def get_all_projects():
     """
     获取所有工程列表
     """
@@ -3606,7 +1356,7 @@ async def get_all_projects():
 # 注意：/api/v1/projects/recent 必须在 /api/v1/projects/{project_id} 之前定义
 # 否则 FastAPI 会将 "recent" 匹配为 project_id 参数
 @app.get("/api/v1/projects/recent")
-async def get_recent_projects(limit: int = 10):
+def get_recent_projects(limit: int = 10):
     """
     获取最近使用的工程列表
     """
@@ -3634,7 +1384,7 @@ async def get_project(project_id: str):
     """
     try:
         db_manager = get_db_manager()
-        project = db_manager.get_project(project_id)
+        project = await asyncio.to_thread(db_manager.get_project, project_id)
 
         if not project:
             raise SoundBotAPIError(
@@ -3642,7 +1392,7 @@ async def get_project(project_id: str):
             )
 
         # 添加文件数量
-        project['file_count'] = db_manager.get_project_file_count(project_id)
+        project['file_count'] = await asyncio.to_thread(db_manager.get_project_file_count, project_id)
 
         return project
     except SoundBotAPIError:
@@ -3653,7 +1403,7 @@ async def get_project(project_id: str):
 
 
 @app.put("/api/v1/projects/{project_id}")
-async def update_project(project_id: str, request: schemas.UpdateProjectRequest):
+def update_project(project_id: str, request: schemas.UpdateProjectRequest):
     """
     更新工程信息
     """
@@ -3669,16 +1419,11 @@ async def update_project(project_id: str, request: schemas.UpdateProjectRequest)
             project_id=project_id,
             name=request.name,
             description=request.description,
-            temp_dir=request.temp_dir,
             settings=request.settings
         )
 
         if not success:
             raise HTTPException(status_code=400, detail="更新工程失败")
-
-        if getattr(config, 'CURRENT_PROJECT_ID', 'default') == project_id:
-            active_temp_dir = request.temp_dir if request.temp_dir is not None else existing.get('temp_dir')
-            config.set_project_temp_clip_dir(active_temp_dir)
 
         return {
             "success": True,
@@ -3693,168 +1438,33 @@ async def update_project(project_id: str, request: schemas.UpdateProjectRequest)
 
 @app.delete("/api/v1/projects/{project_id}")
 async def delete_project(project_id: str):
-    """
-    删除工程（会级联删除所有相关文件、向量数据库和缓存）
-    """
-    if project_id in _projects_deleting:
-        raise SoundBotAPIError("project_deleting", "工程正在删除", status_code=409)
+    db = await asyncio.to_thread(_require_library, project_id)
     _projects_deleting.add(project_id)
     try:
-        if project_id == "default":
-            raise SoundBotAPIError(
-                "default_project_protected", "默认工程不能删除", status_code=400
-            )
-        if not is_safe_project_id(project_id):
-            raise SoundBotAPIError("invalid_project_id", "工程 ID 非法", status_code=400)
-        db_manager = get_db_manager()
-
-        # 检查工程是否存在
-        existing = db_manager.get_project(project_id)
-        if not existing:
-            raise SoundBotAPIError("project_not_found", "工程不存在", status_code=404)
-
-        # Stop all accepted writers before waiting for the per-project lock.
-        cancelled_jobs = db_manager.request_project_job_cancellation(project_id)
-        for job_id in cancelled_jobs:
-            get_ws_manager().cancel_task(job_id)
-
-        # 检查是否是当前工程
-        current_project_id = getattr(config, 'CURRENT_PROJECT_ID', None)
-        is_current_project = (current_project_id == project_id)
-
+        await asyncio.to_thread(db.request_project_job_cancellation, project_id)
         async with _get_project_index_lock(project_id):
-            # Catch jobs that were accepted just before the deletion flag was set.
-            for job_id in db_manager.request_project_job_cancellation(project_id):
-                get_ws_manager().cancel_task(job_id)
-
-            # SQLite is authoritative. If this fails, retain the searchable
-            # collections; if it succeeds, an orphan index directory is harmless
-            # and can be cleaned on the next attempt/startup.
-            success = db_manager.delete_project(project_id)
-            if not success:
-                raise SoundBotAPIError(
-                    "project_delete_failed",
-                    "工程数据删除失败，原索引仍保留",
-                    status_code=503,
-                    retryable=True,
-                )
-
-            from core.search_engine import reset_optimized_searcher
-            from core.ai_chat_service import reset_ai_chat_service
-            from core.indexer import delete_project_index
-
-            reset_optimized_searcher(project_id)
-            reset_ai_chat_service(project_id)
-            reset_searcher(project_id)
-            index_deleted = await _run_model_work(delete_project_index, project_id)
-            if not index_deleted:
-                logger.warning(f"工程 {project_id} 已从 SQLite 删除；孤立索引目录稍后清理")
-
-        # 如果删除的是当前工程，清理缓存并切换到默认工程
-        if is_current_project:
-            logger.info(f"删除的是当前工程 {project_id}，清理缓存并切换到默认工程")
-
-            # 先切换到默认工程
-            config.CURRENT_PROJECT_ID = 'default'
-            config.set_project_temp_clip_dir(None)
-            logger.info("已切换到默认工程")
-
-            # 重置 Searcher
-            reset_optimized_searcher('default')
-            logger.info("Searcher 已重置")
-
-        return {
-            "success": True,
-            "message": "工程已删除",
-            "index_deleted": index_deleted,
-            "was_current_project": is_current_project,
-            "switched_to_default": is_current_project
-        }
-    except SoundBotAPIError:
-        raise
-    except Exception as e:
-        logger.error(f"删除工程失败: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+            if not await asyncio.to_thread(db.delete_project, project_id):
+                raise SoundBotAPIError("project_delete_failed", "移除音效库失败", status_code=503)
+        if config.CURRENT_PROJECT_ID == project_id:
+            projects = await asyncio.to_thread(db.get_all_projects)
+            config.CURRENT_PROJECT_ID = projects[0]["id"] if projects else "default"
+        return {"success": True}
     finally:
         _projects_deleting.discard(project_id)
 
 
 @app.post("/api/v1/projects/{project_id}/switch")
 async def switch_project(project_id: str):
-    """
-    切换到指定工程
+    db = await asyncio.to_thread(_require_library, project_id)
+    await asyncio.to_thread(db.add_to_recent_projects, project_id)
+    config.CURRENT_PROJECT_ID = project_id
+    project = await asyncio.to_thread(db.get_project, project_id)
+    return {"success": True, "project_id": project_id,
+            "project_name": project["name"]}
 
-    会将工程添加到最近工程列表，同时切换向量数据库和清理缓存
-    """
-    try:
-        if not is_safe_project_id(project_id):
-            raise SoundBotAPIError("invalid_project_id", "工程 ID 非法", status_code=400)
-        # Validate before mutating any global state or clearing working caches.
-        db_manager = get_db_manager()
-        project = db_manager.get_project(project_id)
-        if not project:
-            raise SoundBotAPIError("project_not_found", "工程不存在", status_code=404)
-
-        # 获取当前工程ID（用于判断是否真的切换了）
-        old_project_id = getattr(config, 'CURRENT_PROJECT_ID', None)
-
-        # 如果确实切换了工程，先更新当前工程ID，然后清理缓存
-        if old_project_id and old_project_id != project_id:
-            logger.info(f"切换工程: {old_project_id} -> {project_id}，开始清理缓存")
-
-            # Project-scoped caches include the project/revision in their keys.
-            # Only discard the two affected project views; live jobs for other
-            # projects keep their Chroma clients untouched.
-            from core.search_engine import reset_optimized_searcher
-            reset_optimized_searcher(old_project_id)
-            reset_optimized_searcher(project_id)
-            logger.info("Searcher 已重置")
-
-            from core.ai_chat_service import reset_ai_chat_service
-            reset_ai_chat_service(old_project_id)
-            reset_ai_chat_service(project_id)
-            logger.info("AI Chat 工程上下文已重置")
-
-        # 添加到最近工程
-        db_manager.add_to_recent_projects(project_id)
-
-        # 更新全局配置中的当前工程
-        config.CURRENT_PROJECT_ID = project_id
-
-        # 切换工程特定的临时目录。为空时回退到用户全局配置或默认目录。
-        active_temp_dir = config.set_project_temp_clip_dir(project.get('temp_dir'))
-        logger.info(f"当前临时文件目录: {active_temp_dir}")
-
-        # 获取该工程的向量数据库信息
-        from core.embedder import is_embedder_available
-
-        indexer = _get_active_audio_indexer(project_id)
-        indexed_count = indexer.get_indexed_count()
-
-        embedder_available = is_embedder_available()
-
-        return {
-            "success": True,
-            "project_id": project_id,
-            "project_name": project['name'],
-            "message": f"已切换到工程 '{project['name']}'",
-            "cache_cleared": old_project_id != project_id,
-            "vector_db": {
-                "indexed_count": indexed_count,
-                "embedder_available": embedder_available
-            }
-        }
-    except SoundBotAPIError:
-        raise
-    except Exception as e:
-        logger.error(f"切换工程失败: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-# ==================== 工程文件和文件夹管理 ====================
 
 @app.get("/api/v1/projects/{project_id}/files")
-async def get_project_files(
+def get_project_files(
     project_id: str,
     limit: int = Query(default=200, ge=1, le=500),
     cursor: Optional[int] = Query(default=None, ge=1),
@@ -3896,7 +1506,7 @@ class UpdateFolderRequest(BaseModel):
 
 
 @app.get("/api/v1/projects/{project_id}/folders")
-async def get_user_folders(project_id: str):
+def get_user_folders(project_id: str):
     """
     获取指定工程的所有用户自定义文件夹
     """
@@ -3938,13 +1548,14 @@ async def create_user_folder(project_id: str, request: CreateFolderRequest):
             db_manager = get_db_manager()
             if project_id in _projects_deleting:
                 raise HTTPException(status_code=409, detail="工程正在删除")
-            if not db_manager.get_project(project_id):
+            if not await asyncio.to_thread(db_manager.get_project, project_id):
                 raise HTTPException(status_code=404, detail="工程不存在")
 
             import uuid
             folder_id = f"folder_{uuid.uuid4().hex[:8]}"
-            sort_order = len(db_manager.get_user_folders(project_id))
-            success = db_manager.create_user_folder(
+            sort_order = len(await asyncio.to_thread(db_manager.get_user_folders, project_id))
+            success = await asyncio.to_thread(
+                db_manager.create_user_folder,
                 folder_id=folder_id,
                 project_id=project_id,
                 name=request.name,
@@ -3968,118 +1579,29 @@ async def create_user_folder(project_id: str, request: CreateFolderRequest):
 
 
 @app.put("/api/v1/projects/{project_id}/folders/{folder_id}")
-async def update_user_folder(
-    project_id: str,
-    folder_id: str,
-    request: UpdateFolderRequest,
-    background_tasks: BackgroundTasks,
-):
-    """
-    更新用户自定义文件夹
-    """
-    try:
-        async with _get_project_index_lock(project_id):
-            db_manager = get_db_manager()
-            if project_id in _projects_deleting:
-                raise HTTPException(status_code=409, detail="工程正在删除")
-            folder = db_manager.get_user_folder(folder_id)
-            if not folder or folder['project_id'] != project_id:
-                raise HTTPException(status_code=404, detail="文件夹不存在")
-            affected_paths = [
-                mapping["folder_path"]
-                for mapping in db_manager.get_imported_folder_mappings(
-                    project_id, folder_id
-                )
-            ]
-            success = db_manager.update_user_folder(
-                folder_id=folder_id,
-                name=request.name,
-                description=request.description,
-                color=request.color,
-                sort_order=request.sort_order
-            )
-            if not success:
-                raise HTTPException(status_code=400, detail="更新文件夹失败")
-            invalidation = (
-                _invalidate_text_metadata_for_paths_locked(
-                    project_id, affected_paths, background_tasks
-                )
-                if request.name is not None or request.description is not None
-                else {"affected_files": 0, "reindex_job_id": None}
-            )
-            return {
-                "success": True,
-                "message": "文件夹更新成功",
-                **invalidation,
-            }
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"更新用户文件夹失败: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+def update_user_folder(project_id: str, folder_id: str, request: UpdateFolderRequest):
+    db = _require_library(project_id)
+    folder = db.get_user_folder(folder_id)
+    if not folder or folder["project_id"] != project_id:
+        raise SoundBotAPIError("folder_not_found", "分组不存在", status_code=404)
+    if not db.update_user_folder(folder_id=folder_id, **request.model_dump(exclude_none=True)):
+        raise SoundBotAPIError("folder_update_failed", "分组更新失败")
+    return {"success": True}
 
 
 @app.delete("/api/v1/projects/{project_id}/folders/{folder_id}")
-async def delete_user_folder(
-    project_id: str,
-    folder_id: str,
-    background_tasks: BackgroundTasks,
-):
-    """
-    删除用户自定义文件夹
-
-    删除后，该文件夹下的导入文件夹将变为未分类状态
-    """
-    try:
-        async with _get_project_index_lock(project_id):
-            db_manager = get_db_manager()
-            if project_id in _projects_deleting:
-                raise HTTPException(status_code=409, detail="工程正在删除")
-            folder = db_manager.get_user_folder(folder_id)
-            if not folder or folder['project_id'] != project_id:
-                raise HTTPException(status_code=404, detail="文件夹不存在")
-            affected_paths = [
-                mapping["folder_path"]
-                for mapping in db_manager.get_imported_folder_mappings(
-                    project_id, folder_id
-                )
-            ]
-            if not db_manager.delete_user_folder(folder_id):
-                raise HTTPException(status_code=400, detail="删除文件夹失败")
-            invalidation = _invalidate_text_metadata_for_paths_locked(
-                project_id, affected_paths, background_tasks
-            )
-            return {
-                "success": True,
-                "message": f"文件夹 '{folder['name']}' 已删除",
-                **invalidation,
-            }
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"删除用户文件夹失败: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@app.get("/api/v1/projects/{project_id}/folder-tree")
-async def get_imported_folder_tree(project_id: str):
-    """
-    从 SQLite 重建导入文件夹树（扫描时的结构只通过 WebSocket 发送一次）
-    """
-    db_manager = get_db_manager()
-    if not is_safe_project_id(project_id) or not db_manager.get_project(project_id):
-        raise SoundBotAPIError("project_not_found", "工程不存在", status_code=404)
-
-    def build():
-        roots = [mapping["folder_path"] for mapping in db_manager.get_imported_folder_mappings(project_id)]
-        return build_folder_tree(db_manager.get_folder_file_counts(project_id), roots)
-
-    # Reading every path takes about 2 s at 830k files; keep the event loop free.
-    return {"project_id": project_id, "roots": await asyncio.to_thread(build)}
+def delete_user_folder(project_id: str, folder_id: str):
+    db = _require_library(project_id)
+    folder = db.get_user_folder(folder_id)
+    if not folder or folder["project_id"] != project_id:
+        raise SoundBotAPIError("folder_not_found", "分组不存在", status_code=404)
+    if not db.delete_user_folder(folder_id):
+        raise SoundBotAPIError("folder_delete_failed", "分组移除失败")
+    return {"success": True}
 
 
 @app.get("/api/v1/projects/{project_id}/folder-mappings")
-async def get_imported_folder_mappings(project_id: str, user_folder_id: Optional[str] = None):
+def get_imported_folder_mappings(project_id: str, user_folder_id: Optional[str] = None):
     """
     获取导入文件夹的映射关系
     """
@@ -4105,80 +1627,27 @@ async def get_imported_folder_mappings(project_id: str, user_folder_id: Optional
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.post("/api/v1/projects/{project_id}/folder-mappings/{folder_path:path}")
-async def update_folder_mapping(
-    project_id: str,
-    folder_path: str,
-    background_tasks: BackgroundTasks,
-    user_folder_id: Optional[str] = None,
-):
-    """
-    更新导入文件夹的用户文件夹关联
-
-    - **user_folder_id**: 用户文件夹ID，为空表示取消关联（变为未分类）
-    """
-    try:
-        async with _get_project_index_lock(project_id):
-            db_manager = get_db_manager()
-            if project_id in _projects_deleting:
-                raise HTTPException(status_code=409, detail="工程正在删除")
-            if not db_manager.get_project(project_id):
-                raise HTTPException(status_code=404, detail="工程不存在")
-            if user_folder_id:
-                target_folder = db_manager.get_user_folder(user_folder_id)
-                if not target_folder or target_folder["project_id"] != project_id:
-                    raise HTTPException(status_code=404, detail="目标文件夹不存在")
-            mapping = _find_mapping_by_path(
-                db_manager.get_imported_folder_mappings(project_id), folder_path
-            )
-            if not mapping:
-                raise HTTPException(status_code=404, detail="导入文件夹映射不存在")
-            stored_path = str(mapping["folder_path"])
-            if not db_manager.update_imported_folder_mapping(
-                project_id, stored_path, user_folder_id
-            ):
-                raise HTTPException(status_code=400, detail="更新文件夹映射失败")
-            changed = (mapping.get("user_folder_id") or None) != (user_folder_id or None)
-            invalidation = (
-                _invalidate_text_metadata_for_paths_locked(
-                    project_id, [stored_path], background_tasks
-                )
-                if changed
-                else {"affected_files": 0, "reindex_job_id": None}
-            )
-            return {
-                "success": True,
-                "message": "文件夹分类已更新",
-                **invalidation,
-            }
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"更新文件夹映射失败: {e}")
-        raise HTTPException(status_code=500, detail="更新文件夹映射失败，请检查日志")
-
-
-# ==================== AI Chat API ====================
-
 @app.post("/api/v1/ai/chat")
 async def ai_chat(request: schemas.AIChatRequest):
     """
     AI 对话 - 自然语言搜索
     
-    支持流式响应，前端需要使用 EventSource 接收。
+    使用 SSE 流式响应。
     
     请求格式：
     - **message**: 用户消息
     - **history**: 对话历史（可选）
-    - **top_k**: 返回结果数量（默认 20）
-    - **threshold**: 相似度阈值（默认 0.1）
+    - **catalog_view**: 将查询交给支持分页的音效库列表
+    - **top_k**: 兼容旧客户端的返回数量（默认 20）
+    - **threshold**: 兼容旧客户端的相似度参数
+    - **locale**: 首选对话语言（可选）
     
     SSE 流式响应：
     - thinking: 正在分析
     - analyzing: 分析完成
     - searching: 正在搜索
-    - warning: 模型不可用，改为按原文直接搜索（附原因）
-    - results: 搜索结果（fallback=true 表示模型未参与）
+    - catalog_query: 用于音效库目录 API 的查询
+    - results: 兼容旧客户端的搜索结果
     - error: 错误
     - done: 完成
     """
@@ -4187,7 +1656,7 @@ async def ai_chat(request: schemas.AIChatRequest):
     try:
         project_id = request.project_id or "default"
         db_manager = get_db_manager()
-        if not is_safe_project_id(project_id) or not db_manager.get_project(project_id):
+        if not is_safe_project_id(project_id) or not await asyncio.to_thread(db_manager.get_project, project_id):
             raise SoundBotAPIError(
                 "project_not_found", "工程不存在", status_code=404,
                 details={"project_id": project_id},
@@ -4201,6 +1670,8 @@ async def ai_chat(request: schemas.AIChatRequest):
                 top_k=request.top_k,
                 threshold=request.threshold,
                 project_id=project_id,
+                locale=request.locale,
+                catalog_view=request.catalog_view,
             )),
             media_type="text/event-stream",
             headers={
@@ -4216,24 +1687,6 @@ async def ai_chat(request: schemas.AIChatRequest):
         import traceback
         logger.error(f"详细错误: {traceback.format_exc()}")
         raise HTTPException(status_code=500, detail=f"AI 服务暂时不可用: {str(e)}")
-
-
-def _text_embedding_config_signature(provider: str, provider_config: Dict[str, Any]) -> str:
-    """Fingerprint only settings that can change persisted text vectors."""
-    import hashlib
-
-    relevant = {
-        "provider": provider,
-        "type": provider_config.get("type"),
-        "base_url": str(provider_config.get("base_url", "")).rstrip("/"),
-        "model": provider_config.get("model"),
-        "model_name": provider_config.get("model_name"),
-        "dimension": provider_config.get("dimension"),
-        "revision": provider_config.get("revision"),
-        "preprocessing_version": provider_config.get("preprocessing_version"),
-    }
-    encoded = json.dumps(relevant, ensure_ascii=True, sort_keys=True).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
 
 
 @app.get("/api/v1/ai/config")
@@ -4266,135 +1719,26 @@ async def get_ai_config():
 
 
 @app.post("/api/v1/ai/config")
-async def save_ai_config(
-    request: schemas.AIConfigRequest,
-    background_tasks: BackgroundTasks,
-):
-    """
-    保存 AI 配置
-    
-    - **llm_provider**: LLM 提供者 (lm_studio/ollama/external)
-    - **llm_config**: LLM 提供者配置
-    - **embedding_provider**: Embedding 提供者 (default/local/external)
-    - **embedding_config**: Embedding 提供者配置
-    """
-    try:
-        from core.llm_config_manager import get_llm_config_manager
-        from core.llm_client import reset_llm_client
-        from core.ai_chat_service import reset_ai_chat_service
-        from core.search_engine import reset_optimized_searcher
-        
-        config_manager = get_llm_config_manager()
-        old_embedding = config_manager.get_embedding_config()
-        old_provider = config_manager.get_embedding_provider()
-        old_signature = _text_embedding_config_signature(
-            old_provider, old_embedding.get(old_provider, {})
-        )
-        
-        config_manager.save_full_config(
-            llm_provider=request.llm_provider,
-            llm_config=request.llm_config,
-            embedding_provider=request.embedding_provider,
-            embedding_config=request.embedding_config
-        )
+async def save_ai_config(request: schemas.AIConfigRequest):
+    from core.llm_config_manager import get_llm_config_manager
+    from core.llm_client import reset_llm_client
+    from core.ai_chat_service import reset_ai_chat_service
 
-        new_embedding = config_manager.get_embedding_config()
-        new_provider = config_manager.get_embedding_provider()
-        new_signature = _text_embedding_config_signature(
-            new_provider, new_embedding.get(new_provider, {})
-        )
-        stale_projects = []
-        if old_signature != new_signature:
-            try:
-                db_manager = get_db_manager()
-                for project in db_manager.get_all_projects():
-                    project_id = project["id"]
-                    changed = db_manager.mark_project_artifacts(
-                        project_id, ["text_vector"], "stale"
-                    )
-                    db_manager.upsert_index_manifest(
-                        project_id,
-                        "text_vector",
-                        engine_fingerprint=new_signature,
-                        state="stale",
-                        revision_increment=1,
-                    )
-                    reset_optimized_searcher(project_id)
-                    job_id = db_manager.create_job(
-                        project_id, "index_rebuild", changed
-                    )
-                    background_tasks.add_task(
-                        _repair_index_task,
-                        job_id,
-                        project_id,
-                        ["text_vector"],
-                        "rebuild",
-                    )
-                    stale_projects.append({
-                        "project_id": project_id,
-                        "files": changed,
-                        "job_id": job_id,
-                    })
-            except Exception as index_error:
-                # Metadata/credential saving already succeeded.  Do not make
-                # Electron roll back its secure-store transaction; report the
-                # index invalidation problem without including config values.
-                logger.exception("文本索引失效标记失败: %s", index_error)
-                stale_projects.append({
-                    "project_id": None,
-                    "files": 0,
-                    "error": "text_index_invalidation_failed",
-                })
-        
-        # 重置 LLM 客户端和 AI Chat 服务以应用新配置
-        reset_llm_client()
-        reset_ai_chat_service()
-        
-        return {
-            "success": True,
-            "message": "配置已保存",
-            "text_index_stale": stale_projects,
-        }
-    except Exception as e:
-        logger.error(f"保存 AI 配置失败: {e}")
-        raise HTTPException(status_code=500, detail="保存配置失败，请检查日志")
+    get_llm_config_manager().save_full_config(**request.model_dump())
+    reset_llm_client()
+    reset_ai_chat_service()
+    return {"success": True, "message": "配置已保存", "text_index_stale": []}
 
 
 @app.post("/api/v1/ai/config/test")
 async def test_ai_config(request: schemas.AIConfigRequest):
-    """
-    测试 AI 配置连接
-    
-    - **llm_provider**: LLM 提供者
-    - **llm_config**: LLM 提供者配置
-    - **embedding_provider**: Embedding 提供者
-    - **embedding_config**: Embedding 提供者配置
-    """
-    try:
-        from core.llm_config_manager import get_llm_config_manager
-        
-        config_manager = get_llm_config_manager()
-        
-        # 测试 LLM 连接
-        llm_result = await config_manager.test_llm_connection(
-            provider=request.llm_provider,
-            provider_config=request.llm_config
-        )
-        
-        # 测试 Embedding 连接
-        embedding_result = await config_manager.test_embedding_connection(
-            provider=request.embedding_provider,
-            provider_config=request.embedding_config
-        )
-        
-        return {
-            "success": llm_result.get("success", False) and embedding_result.get("success", False),
-            "llm": llm_result,
-            "embedding": embedding_result
-        }
-    except Exception as e:
-        logger.error(f"测试 AI 配置失败: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    """Test the optional assistant connection."""
+    from core.llm_config_manager import get_llm_config_manager
+
+    result = await get_llm_config_manager().test_llm_connection(
+        provider=request.llm_provider, provider_config=request.llm_config
+    )
+    return {**result, "llm": result}
 
 
 @app.get("/api/v1/ai/status")
@@ -4407,7 +1751,6 @@ async def get_ai_status():
     try:
         from core.llm_config_manager import get_llm_config_manager
         from core.llm_client import get_llm_client
-        from core.embedder import is_embedder_available
         
         config_manager = get_llm_config_manager()
         
@@ -4429,7 +1772,7 @@ async def get_ai_status():
                 llm_available = False
         
         # 检查 Embedding 可用性
-        embedding_available = is_embedder_available()
+        embedding_available = False
         
         return {
             "success": True,
@@ -4450,31 +1793,32 @@ async def get_ai_status():
 # ==================== 主入口 ====================
 
 if __name__ == "__main__":
-    # PyInstaller 打包后的 Windows 多进程支持
-    import sys
     import socket
-    import multiprocessing
-    multiprocessing.freeze_support()
 
-    # 自动寻找可用端口（避免端口冲突）
-    _port = config.PORT
-    for _attempt in range(20):
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as _s:
-                _s.bind((config.HOST, _port))
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        if os.name == "nt":
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        for requested in range(config.PORT, min(config.PORT + 20, 65536)):
+            try:
+                listener.bind((config.HOST, requested))
                 break
-        except OSError:
-            _port += 1
-    else:
-        print(f"[FATAL] No free port found in range {config.PORT}–{config.PORT + 19}", flush=True)
-        sys.exit(1)
+            except OSError:
+                if requested == 0:
+                    raise
+        else:
+            raise SystemExit(f"[FATAL] No free port near {config.PORT}")
+        listener.listen()
+        bound_port = listener.getsockname()[1]
+        print(f"[SoundBot] BOUND_PORT={bound_port}", flush=True)
+        from core.automation_security import publish_instance
+        publish_instance(bound_port, INSTANCE_ID, INSTANCE_SECRET)
+        server = uvicorn.Server(uvicorn.Config(app, host=config.HOST, port=bound_port, log_level="info"))
+        if os.environ.get("SOUNDBOT_MANAGED_BACKEND") == "1":
+            def watch_parent():
+                try:
+                    sys.stdin.buffer.read(1)
+                finally:
+                    server.should_exit = True
 
-    if _port != config.PORT:
-        print(f"[SoundBot] Port {config.PORT} busy, using port {_port}", flush=True)
-    print(f"[SoundBot] BOUND_PORT={_port}", flush=True)
-
-    # 必须传 app 对象而非字符串 "main:app"
-    # 字符串形式会让 uvicorn 尝试 importlib.import_module("main")，
-    # 在 PyInstaller 冻结环境中会失败：Could not import module "main"
-    _uvicorn_server = uvicorn.Server(uvicorn.Config(app, host=config.HOST, port=_port, log_level='info'))
-    _uvicorn_server.run()
+            threading.Thread(target=watch_parent, name="soundbot-parent-pipe", daemon=True).start()
+        server.run(sockets=[listener])

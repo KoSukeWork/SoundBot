@@ -42,12 +42,11 @@ async function run() {
     electronAPI: typeof window.electronAPI,
     selectAudioFiles: typeof window.electronAPI?.fileImport?.selectAudioFiles,
     selectFolder: typeof window.electronAPI?.fileImport?.selectFolder,
+    onLibraryDrop: typeof window.electronAPI?.fileImport?.onLibraryDrop,
     getCapabilities: typeof window.electronAPI?.fileImport?.getCapabilities,
     importFiles: typeof window.electronAPI?.backendAPI?.importFiles,
     importFolderAsync: typeof window.electronAPI?.backendAPI?.importFolderAsync,
     getWaveformById: typeof window.electronAPI?.backendAPI?.getWaveformById,
-    getMcpSettings: typeof window.electronAPI?.mcp?.getSettings,
-    saveMcpSettings: typeof window.electronAPI?.mcp?.saveSettings,
     legacyNodeAPI: typeof window.nodeAPI
   })`);
 
@@ -56,12 +55,11 @@ async function run() {
   for (const key of [
     'selectAudioFiles',
     'selectFolder',
+    'onLibraryDrop',
     'getCapabilities',
     'importFiles',
     'importFolderAsync',
-    'getWaveformById',
-    'getMcpSettings',
-    'saveMcpSettings'
+    'getWaveformById'
   ]) {
     assert.equal(contract[key], 'function', `${key} is not exposed by the sandboxed preload`);
   }
