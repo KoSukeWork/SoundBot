@@ -5,7 +5,11 @@ if __name__ == "__main__":
     import sys
 
     multiprocessing.freeze_support()
-    if sys.argv[1:] == ["--mcp"]:
+    if sys.argv[1:2] == ["--native-storage"]:
+        from core.native_storage import cli
+
+        raise SystemExit(cli(sys.argv[2:]))
+    elif sys.argv[1:] == ["--mcp"]:
         from soundbot_mcp import create_server
 
         create_server().run(transport="stdio")
@@ -15,4 +19,4 @@ if __name__ == "__main__":
 
         run(main)
     else:
-        raise SystemExit("Expected --native-gpu or --mcp")
+        raise SystemExit("Expected --native-gpu, --native-storage or --mcp")

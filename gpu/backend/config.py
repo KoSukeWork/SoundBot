@@ -121,8 +121,8 @@ def find_models_dir() -> Path:
 
 def get_data_dir() -> Path:
     """Database storage only; settings, secrets, logs and caches stay in userData."""
-    from core.storage_paths import resolve_data_dir
-    return resolve_data_dir(get_user_data_dir())
+    from core.storage_paths import native_storage_paths
+    return native_storage_paths(get_user_data_dir())[1]
 
 
 def get_db_path() -> Path:

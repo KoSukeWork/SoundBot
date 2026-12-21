@@ -6,7 +6,7 @@ use std::{fs, path::Path};
 use crate::library::{Library, display_path, json_query};
 use crate::native_media::Media;
 use crate::sqlite::Parameter::Text;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde_json::{Value, json};
 
 pub(crate) fn entry(
@@ -37,11 +37,7 @@ pub(crate) fn collect(
 ) -> Result<Value> {
     let db = library.connect()?;
     let mut files = media.cleanup(requested)?;
-    let profile = library
-        .database()
-        .parent()
-        .and_then(Path::parent)
-        .context("Missing profile")?;
+    let profile = library.profile();
     let cache = profile.join("cache/automation");
     let clean_artifacts = || -> Result<Vec<Value>> {
         let mut files = Vec::new();

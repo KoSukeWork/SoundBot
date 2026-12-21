@@ -210,12 +210,7 @@ impl Automation {
         let (wake, queued) = mpsc::sync_channel(1);
         let service = Arc::new(Service {
             catalog,
-            profile: library
-                .database()
-                .parent()
-                .and_then(Path::parent)
-                .context("Missing application profile")?
-                .to_owned(),
+            profile: library.profile().to_owned(),
             library,
             instance: security::id(),
             proof: security::secret()?,

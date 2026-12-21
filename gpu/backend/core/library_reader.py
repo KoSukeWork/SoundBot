@@ -7,6 +7,7 @@ from pathlib import Path
 
 import config
 from core.data_migration import MOVED, PENDING
+from core.storage_paths import native_storage_paths
 from models.schemas import SearchRequest
 
 
@@ -17,7 +18,8 @@ def _library():
     root = config.get_data_dir()
     if (config.get_user_data_dir() / PENDING).exists() or (root / MOVED).exists():
         raise RuntimeError("音效库正在迁移或已迁移，请在 SoundBot 中完成目录切换")
-    native = config.get_user_data_dir() / "db" / "soundbot.db"
+    catalog, _ = native_storage_paths(config.get_user_data_dir())
+    native = catalog / "db" / "soundbot.db"
     path = native if native.is_file() else root / "db" / "soundmind.db"
     if not path.is_file():
         raise RuntimeError("未找到音效库，请先启动 SoundBot 并检查数据目录")

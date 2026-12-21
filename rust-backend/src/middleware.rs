@@ -209,8 +209,7 @@ impl Middleware {
                 Some(Workspace::AudioMesh(workspace)) => Some(workspace),
                 _ => None,
             };
-            let profile = self.library.database().parent().and_then(Path::parent);
-            let result = audiomesh::Workspace::connect(profile, payload, previous);
+            let result = audiomesh::Workspace::connect(Some(self.library.profile()), payload, previous);
             match result {
                 Ok((workspace, response)) => {
                     *active = Some(Workspace::AudioMesh(workspace));

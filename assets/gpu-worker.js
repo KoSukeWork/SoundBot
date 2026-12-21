@@ -59,23 +59,54 @@ function createGpuWorker({ packaged, resources, appRoot, token, profile }) {
     });
   }
 
-  async function stop() {
+  async function stop({ force = true } = {}) {
     const worker = child;
     if (!worker) return;
     worker.stdin.end();
-    const timeout = setTimeout(() => worker.kill(), 30000);
+    let timeout;
     try {
-      await stopped;
+      await Promise.race([stopped, new Promise((_, reject) => {
+        timeout = setTimeout(() => {
+          if (force) worker.kill();
+          else reject(new Error('GPU 后端还在退出，请稍后再试'));
+        }, 30000);
+      })]);
     } finally {
       clearTimeout(timeout);
     }
+  }
+
+  function storageTool(args) {
+    if (!configured()) throw new Error('缺少数据目录迁移工具');
+    const command = [...(packaged ? [] : [entry]), '--native-storage', ...args];
+    return new Promise((resolve, reject) => {
+      const utility = spawn(executable, command, {
+        env: { ...process.env, SOUNDBOT_USER_DATA_DIR: profile(), PYTHONIOENCODING: 'utf-8' },
+        cwd: packaged ? path.dirname(executable) : path.dirname(entry),
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe']
+      });
+      let output = '', errors = '';
+      utility.stdout.setEncoding('utf8').on('data', data => { output += data; });
+      utility.stderr.setEncoding('utf8').on('data', data => { errors += data; });
+      utility.once('error', reject);
+      utility.once('close', code => {
+        try {
+          const result = JSON.parse(output.trim());
+          if (code || result.error) reject(new Error(result.error || errors));
+          else resolve(result);
+        } catch (error) {
+          reject(new Error(errors.trim() || error.message));
+        }
+      });
+    });
   }
 
   async function request(action, payload) {
     if (action === 'status' && !port) {
       return { available: configured(), loading: Boolean(child) && !failure, error: failure };
     }
-    const routes = { status: '/status', search: '/search', pause: '/pause', mcp: '/mcp' };
+    const routes = { status: '/status', search: '/search', pause: '/pause', rebuild: '/rebuild', mcp: '/mcp' };
     if (!Object.hasOwn(routes, action) || !port) throw new Error('GPU 后端未就绪');
     const url = new URL(routes[action], 'http://127.0.0.1:' + port);
     if (action === 'status' && payload?.project_id) url.searchParams.set('project_id', payload.project_id);
@@ -97,7 +128,7 @@ function createGpuWorker({ packaged, resources, appRoot, token, profile }) {
     return result;
   }
 
-  return { start, stop, request };
+  return { start, stop, request, configured, storageTool };
 }
 
 module.exports = { createGpuWorker };

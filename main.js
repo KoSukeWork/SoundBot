@@ -128,6 +128,7 @@ let rendererBridgeReady = false;
 let rendererPreloadFailure = null;
 const activeBackendRequests = new Map();
 let quitInProgress = false;
+let storageOperation = null;
 let pendingConfirmation;
 const pluginEditorSessions = new Set();
 let pendingSplashState = {
@@ -798,6 +799,7 @@ async function waitForBackendHealth(timeoutMs = 120000) {
 }
 
 async function ensureBackendStarted() {
+  if (storageOperation) return { success: false, error: t('正在迁移音效库…') };
   if (backendStartupPromise) {
     return await backendStartupPromise;
   }
@@ -1095,8 +1097,8 @@ function createBackendRequest(action, data = {}) {
 /**
  * 停止后端服务
  */
-async function stopBackend() {
-  await gpuWorker.stop();
+async function stopBackend({ force = true } = {}) {
+  await gpuWorker.stop({ force });
   for (const controller of activeBackendRequests.values()) controller.abort();
   activeBackendRequests.clear();
   if (!backendProcess) {
@@ -1106,17 +1108,21 @@ async function stopBackend() {
   console.log('[Backend] Stopping backend service');
 
   const child = backendProcess;
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const finish = () => {
       clearTimeout(timeout);
       if (backendProcess === child) backendProcess = null;
       resolve({ success: true });
     };
     const timeout = setTimeout(() => {
+      if (!force) {
+        reject(new Error('Rust 后端还在退出，请稍后再试'));
+        return;
+      }
       console.warn('[Backend] Force killing backend process');
       child.kill('SIGKILL');
       finish();
-    }, 5000);
+    }, force ? 5000 : 30000);
 
     child.once('close', finish);
     if (rustPreview || rustIntegrated || rustNative) {
@@ -1126,6 +1132,31 @@ async function stopBackend() {
       child.kill();
     }
   });
+}
+
+async function changeStorage(args) {
+  if (mainWindow?.hasUnsavedMiddlewareEdits || openPluginEditors) {
+    throw new Error(t('请先完成当前编辑，再迁移音效库。'));
+  }
+  const active = await requestBackendJson(apiBaseUrl + '/jobs/active', { signal: AbortSignal.timeout(5000) });
+  if (active.length) throw new Error(t('请等待当前任务结束，再迁移音效库。'));
+  await stopBackend({ force: false });
+  let switched = false;
+  try {
+    const result = await gpuWorker.storageTool(args);
+    switched = true;
+    const started = await startBackend();
+    if (!started.success) throw new Error(started.error);
+    return result;
+  } catch (error) {
+    if (switched) {
+      await stopBackend({ force: false });
+      await gpuWorker.storageTool(['--rollback']);
+    }
+    const restored = await startBackend();
+    if (!restored.success) throw new Error(`${error.message} · ${restored.error}`);
+    throw error;
+  }
 }
 
 // ==================== 窗口管理 ====================
@@ -1426,6 +1457,33 @@ function setupIpcHandlers() {
   });
 
   // 后端 API 代理
+  ipcMain.handle('native-storage', async (event, action) => {
+    try {
+      if (event.sender !== mainWindow?.webContents) throw new Error('窗口不可用');
+      const available = rustNative && gpuWorker.configured();
+      if (!available) return { available: false };
+      if (action === 'status') return { available: true, ...await gpuWorker.storageTool(['--status']) };
+      if (storageOperation) throw new Error(t('正在迁移音效库…'));
+      let args;
+      if (action === 'move') {
+        const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, { properties: ['openDirectory', 'createDirectory'] });
+        if (canceled || !filePaths.length) return { cancelled: true };
+        args = ['--to', filePaths[0]];
+      } else if (action === 'rollback') args = ['--rollback'];
+      else throw new Error('未知数据目录操作');
+      if (storageOperation) throw new Error(t('正在迁移音效库…'));
+      storageOperation = changeStorage(args);
+      try {
+        const result = await storageOperation;
+        setImmediate(() => mainWindow?.webContents.reload());
+        return result;
+      } finally {
+        storageOperation = null;
+      }
+    } catch (error) {
+      return toBackendError(error, { action });
+    }
+  });
   ipcMain.handle('gpu-worker', async (event, action, data) => {
     try {
       if (event.sender !== mainWindow?.webContents) throw new Error('窗口不可用');
@@ -2072,6 +2130,12 @@ app.on('activate', () => {
 });
 
 app.on('before-quit', async (event) => {
+  if (storageOperation) {
+    event.preventDefault();
+    await storageOperation.catch(() => {});
+    app.quit();
+    return;
+  }
   if (mainWindow?.hasUnsavedMiddlewareEdits && !quitInProgress) {
     event.preventDefault();
     mainWindow.close();

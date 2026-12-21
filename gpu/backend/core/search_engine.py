@@ -372,14 +372,28 @@ class OptimizedAudioSearcher(AudioSearcher):
         queries: Sequence[np.ndarray],
         limit: int,
         filters: Optional[Dict[str, Any]],
+        scope_ids: Optional[Sequence[str]] = None,
     ) -> List[str]:
         count = int(collection.count())
         if count <= 0:
             return []
+        where = build_chroma_where(filters)
+        embeddings = [vector.tolist() for vector in queries]
+        if scope_ids is not None:
+            best = [[] for _ in queries]
+            for start in range(0, len(scope_ids), 4096):
+                ids = list(scope_ids[start:start + 4096])
+                result = collection.query(
+                    query_embeddings=embeddings, ids=ids, n_results=min(limit, len(ids), count),
+                    where=where, include=["distances"],
+                )
+                for i, (matches, distances) in enumerate(zip(result["ids"], result["distances"])):
+                    best[i] = sorted([*best[i], *zip(distances, matches)])[:limit]
+            return list(dict.fromkeys(file_id for matches in best for _, file_id in matches))
         raw = collection.query(
-            query_embeddings=[vector.tolist() for vector in queries],
+            query_embeddings=embeddings,
             n_results=min(limit, count),
-            where=build_chroma_where(filters),
+            where=where,
             include=[],
         )
         return list(
@@ -471,10 +485,15 @@ class OptimizedAudioSearcher(AudioSearcher):
         offset: int,
         min_similarity: float,
         filters: Optional[Dict[str, Any]],
+        scope_ids: Optional[Sequence[str]] = None,
     ) -> Tuple[List[SearchResult], int, Dict[str, float]]:
         """Score keyword matches and nearest neighbours; return the requested page."""
         keyword_by_variant = [index.score(variant.text) for variant in variants]
         allowed = index.allowed(filters)
+        if scope_ids is not None:
+            scoped = np.zeros(index.size, dtype=bool)
+            scoped[[index.positions[file_id] for file_id in scope_ids if file_id in index.positions]] = True
+            allowed = scoped if allowed is None else allowed & scoped
         best_keyword = np.max(
             [v.weight * s for v, s in zip(variants, keyword_by_variant)], axis=0
         )
@@ -490,7 +509,7 @@ class OptimizedAudioSearcher(AudioSearcher):
             if queries is None:
                 continue
             try:
-                found = self._nearest_file_ids(collection, queries, nearest, filters)
+                found = self._nearest_file_ids(collection, queries, nearest, filters, scope_ids)
             except Exception as exc:
                 logger.warning("%s 向量检索失败，只用其余结果: %s", kind, exc)
                 continue
@@ -598,6 +617,7 @@ class OptimizedAudioSearcher(AudioSearcher):
         progress_callback: Optional[Callable[[str, float], None]] = None,
         offset: int = 0,
         alternatives: Optional[Sequence[str]] = None,
+        scope_ids: Optional[Sequence[str]] = None,
     ) -> Tuple[List[SearchResult], Dict[str, Any]]:
         """Rank files for a query. See core.ranking for what the score means.
 
@@ -654,6 +674,8 @@ class OptimizedAudioSearcher(AudioSearcher):
             "model_fingerprint": audio_fingerprint,
             "text_fingerprint": self._configured_text_fingerprint(),
         }
+        if scope_ids is not None:
+            cache_context["scope"] = hashlib.sha256("\0".join(scope_ids).encode()).hexdigest()
 
         await report("checking_cache", 0.1)
 
@@ -727,6 +749,7 @@ class OptimizedAudioSearcher(AudioSearcher):
             offset=offset,
             min_similarity=float(min_similarity),
             filters=filters,
+            scope_ids=scope_ids,
         )
 
         await report("caching", 0.95)

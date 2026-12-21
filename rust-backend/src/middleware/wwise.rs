@@ -720,12 +720,7 @@ impl Drop for TempImportFile {
 }
 
 fn backup_directory(library: &Library) -> Result<PathBuf> {
-    let profile = library
-        .database()
-        .parent()
-        .and_then(Path::parent)
-        .context("Missing profile")?
-        .canonicalize()?;
+    let profile = library.profile().canonicalize()?;
     let root = profile.join("wwise-backups");
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);

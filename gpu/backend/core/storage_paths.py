@@ -6,6 +6,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+NATIVE_STORAGE = 'native-storage.json'
+
 
 def resolve_data_dir(user_data, environ=None):
     env = os.environ if environ is None else environ
@@ -23,17 +25,27 @@ def resolve_data_dir(user_data, environ=None):
     return Path(value).expanduser().resolve()
 
 
+def native_storage_paths(profile):
+    profile = Path(profile).resolve()
+    settings = profile / NATIVE_STORAGE
+    if not settings.exists():
+        return profile, resolve_data_dir(profile)
+    value = json.loads(settings.read_text(encoding='utf-8'))
+    paths = tuple(Path(value[key]) for key in ('catalog', 'vectors'))
+    if not all(path.is_absolute() and path.is_dir() for path in paths):
+        raise RuntimeError('SoundBot storage directory is unavailable')
+    return paths
+
+
 @contextmanager
-def directory_lock(root):
+def directory_lock(root, filename='.soundbot-storage.lock'):
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
-    lock = (root / '.soundbot-storage.lock').open('a+b')
+    lock = (root / filename).open('a+b')
     locked = False
     try:
-        lock.seek(0, 2)
-        if lock.tell() == 0:
-            lock.write(b'0')
-            lock.flush()
+        # Windows byte-range locks can cover an empty file. Writing the
+        # first byte would fail while the Rust service owns its empty lock.
         lock.seek(0)
         if os.name == 'nt':
             import msvcrt

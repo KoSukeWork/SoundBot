@@ -2007,6 +2007,10 @@ def _get_project_searcher(project_id: str):
 
 @app.post("/api/v1/search", response_model=schemas.SearchResponse)
 async def search_audio(request: schemas.SearchRequest):
+    return await search_audio_in_scope(request)
+
+
+async def search_audio_in_scope(request: schemas.SearchRequest, scope_ids=None):
     """
     语义搜索音频（同步版本，保持向后兼容）
 
@@ -2042,7 +2046,8 @@ async def search_audio(request: schemas.SearchRequest):
             top_k=request.top_k,
             min_similarity=request.threshold,
             filters=filters if filters else None,
-            use_cache=True
+            use_cache=True,
+            **({"scope_ids": scope_ids} if scope_ids is not None else {}),
         )
 
         logger.info(f"搜索 '{request.query}': 找到 {len(results)} 个结果, 耗时 {stats.get('duration', 0):.3f}s, 缓存命中: {stats.get('cache_hit', False)}")
@@ -2720,6 +2725,8 @@ async def _repair_index_task(
     project_id: str,
     kinds: List[str],
     mode: str,
+    *,
+    activation=None,
 ) -> None:
     if project_id in _projects_deleting:
         get_db_manager().update_job(
@@ -2732,7 +2739,7 @@ async def _repair_index_task(
                 job_id, state="cancelled", stage="project_deleting"
             )
             return
-        await _repair_index_task_locked(job_id, project_id, kinds, mode)
+        await _repair_index_task_locked(job_id, project_id, kinds, mode, activation=activation)
 
 
 async def _repair_index_task_locked(
@@ -2740,6 +2747,8 @@ async def _repair_index_task_locked(
     project_id: str,
     kinds: List[str],
     mode: str,
+    *,
+    activation=None,
 ) -> None:
     from core.audio_service import get_audio_service, AudioServiceError
     from core.index_lifecycle import (
@@ -3009,55 +3018,62 @@ async def _repair_index_task_locked(
                 # verified shadow. A total transient/provider failure may not.
                 if success_count > 0 or candidate_count == 0 or all_permanently_excluded:
                     eligible[kind] = vector_targets[kind]
-            if eligible:
-                activate_verified_shadows(
-                    db_manager,
-                    project_id,
-                    eligible,
-                    {
-                        kind: len(set(shadow_success.get(kind, [])))
-                        for kind in eligible
-                    },
-                )
-                for kind in eligible:
-                    engine_fingerprint = eligible[kind].get_manifest().get(
-                        "engine_fingerprint"
-                    )
-                    for file_id in shadow_success[kind]:
-                        record = db_manager.get_file_by_uuid(file_id, project_id)
-                        db_manager.set_artifact_state(
-                            project_id,
-                            file_id,
-                            kind,
-                            "ready",
-                            source_fingerprint=(record.source_fingerprint if record else None),
-                            engine_fingerprint=engine_fingerprint,
-                        )
-                    for file_id, outcome in shadow_outcomes.get(kind, {}).items():
-                        record = db_manager.get_file_by_uuid(file_id, project_id)
-                        db_manager.set_artifact_state(
-                            project_id,
-                            file_id,
-                            kind,
-                            outcome["state"],
-                            source_fingerprint=(record.source_fingerprint if record else None),
-                            error_code=outcome.get("error_code"),
-                            error_message=outcome.get("error_message"),
-                        )
-            for kind, indexer in vector_targets.items():
-                if kind not in shadow_kinds:
-                    db_manager.upsert_index_manifest(
+            job = db_manager.get_job(job_id)
+            if _shutting_down or (job and job["cancel_requested"]):
+                db_manager.update_job(job_id, state="cancelled", stage="cancelled")
+                return
+            if activation is not None and (any(failures.values()) or set(eligible) != shadow_kinds):
+                raise RuntimeError("有素材未能完成索引，已保留现有索引")
+            with activation() if activation is not None else db_manager.transaction():
+                if eligible:
+                    activate_verified_shadows(
+                        db_manager,
                         project_id,
-                        kind,
-                        **_manifest_update_values(indexer.get_manifest()),
-                        revision_increment=1,
+                        eligible,
+                        {
+                            kind: len(set(shadow_success.get(kind, [])))
+                            for kind in eligible
+                        },
                     )
-                    continue
-                if kind in eligible:
-                    continue
-                db_manager.upsert_index_manifest(
-                    project_id, kind, state="rebuild_failed"
-                )
+                    for kind in eligible:
+                        engine_fingerprint = eligible[kind].get_manifest().get(
+                            "engine_fingerprint"
+                        )
+                        for file_id in shadow_success[kind]:
+                            record = db_manager.get_file_by_uuid(file_id, project_id)
+                            db_manager.set_artifact_state(
+                                project_id,
+                                file_id,
+                                kind,
+                                "ready",
+                                source_fingerprint=(record.source_fingerprint if record else None),
+                                engine_fingerprint=engine_fingerprint,
+                            )
+                        for file_id, outcome in shadow_outcomes.get(kind, {}).items():
+                            record = db_manager.get_file_by_uuid(file_id, project_id)
+                            db_manager.set_artifact_state(
+                                project_id,
+                                file_id,
+                                kind,
+                                outcome["state"],
+                                source_fingerprint=(record.source_fingerprint if record else None),
+                                error_code=outcome.get("error_code"),
+                                error_message=outcome.get("error_message"),
+                            )
+                for kind, indexer in vector_targets.items():
+                    if kind not in shadow_kinds:
+                        db_manager.upsert_index_manifest(
+                            project_id,
+                            kind,
+                            **_manifest_update_values(indexer.get_manifest()),
+                            revision_increment=1,
+                        )
+                        continue
+                    if kind in eligible:
+                        continue
+                    db_manager.upsert_index_manifest(
+                        project_id, kind, state="rebuild_failed"
+                    )
         else:
             for kind, indexer in vector_targets.items():
                 db_manager.upsert_index_manifest(

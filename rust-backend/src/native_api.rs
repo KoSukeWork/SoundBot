@@ -47,12 +47,7 @@ impl Native {
                 }
             })?;
         let media = crate::native_media::Media::new(library.clone());
-        let profile = library
-            .database()
-            .parent()
-            .and_then(Path::parent)
-            .ok_or_else(|| anyhow::anyhow!("Missing SoundBot data directory"))?;
-        let assistant = crate::assistant::Assistant::open(profile.join("ai_config.json"))?;
+        let assistant = crate::assistant::Assistant::open(library.profile().join("ai_config.json"))?;
         let middleware = crate::middleware::Middleware::new(library.clone());
         let vst = crate::vst::Vst::new(library.clone())?;
         Ok(Self {
@@ -378,6 +373,12 @@ impl Native {
                     return Some(invalid_request());
                 }
                 self.library.create_group(project, &payload)
+            }
+            (&Method::POST, ["", "api", "v1", "projects", project, "catalog", "scope"]) => {
+                let Ok(scope) = serde_json::from_value::<crate::catalog::Search>(payload) else {
+                    return Some(invalid_request());
+                };
+                catalog.scope_ids(project, &scope)
             }
             (&Method::POST, ["", "api", "v1", "projects", project, "catalog", "update"]) => {
                 let Ok(update) = serde_json::from_value(payload) else {

@@ -36,6 +36,23 @@ const PROVIDERS: &[&str] = &[
 const EMBEDDINGS: &[&str] = &["default", "local", "external"];
 const INTENT: &str = r#"You are SoundBot's sound effects assistant. Classify the last message as a conversational request or a search of the sound library. Output only JSON: {"type":"search","keywords":["english sound effect keyword"]} or {"type":"chat"}. Use specific sound sources, materials and actions."#;
 
+#[derive(Debug)]
+struct ProviderStatus(u16);
+
+impl std::fmt::Display for ProviderStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP {}", self.0)
+    }
+}
+
+impl std::error::Error for ProviderStatus {}
+
+fn provider_status(error: &anyhow::Error) -> Option<u16> {
+    error
+        .downcast_ref::<ProviderStatus>()
+        .map(|status| status.0)
+}
+
 #[derive(Clone)]
 pub struct Assistant {
     path: PathBuf,
@@ -198,13 +215,22 @@ impl Assistant {
             {
                 return;
             }
-            let Either::Left((answer, _)) = select(
+            let Either::Left((intent_result, _)) = select(
                 Box::pin(intent(&config, &payload, &message)),
                 Box::pin(sender.closed()),
             )
             .await
             else {
                 return;
+            };
+            let (answer, fallback) = match intent_result {
+                Ok(answer) => (answer, false),
+                Err(warning) => {
+                    if send(&sender, warning).await.is_err() {
+                        return;
+                    }
+                    (json!({"type":"search","keywords":[message]}), true)
+                }
             };
             let provider = config["llm"]["provider"].as_str().unwrap_or("lm_studio");
             if answer["type"] == "chat" {
@@ -237,8 +263,9 @@ impl Assistant {
                 };
                 let event = match reply {
                     Ok(text) => json!({"type":"chat","content":text}),
-                    Err(_) => {
-                        json!({"type":"error","code":"assistant_unavailable","retryable":true})
+                    Err(error) => {
+                        json!({"type":"error","code":"assistant_unavailable","retryable":true,
+                            "provider_status":provider_status(&error)})
                     }
                 };
                 let _ = send(&sender, event).await;
@@ -267,7 +294,7 @@ impl Assistant {
                 if payload["catalog_view"] == true {
                     let _ = send(
                         &sender,
-                        json!({"type":"catalog_query","query":effective,"project_id":project,"folder":folder}),
+                        json!({"type":"catalog_query","query":effective,"project_id":project,"folder":folder,"fallback":fallback}),
                     )
                     .await;
                 } else {
@@ -288,7 +315,7 @@ impl Assistant {
                             item
                         }).collect();
                         Ok::<_,anyhow::Error>(json!({"type":"results","results":results,"count":results.len(),
-                            "summary":format!("找到 {} 条相关音效",results.len()),"project_id":project}))
+                            "summary":format!("找到 {} 条相关音效",results.len()),"project_id":project,"fallback":fallback}))
                     }).await;
                     let event = work.ok().and_then(Result::ok).unwrap_or_else(
                         || json!({"type":"error","code":"ai_chat_failed","retryable":false}),
@@ -490,29 +517,46 @@ async fn models(provider: &str, config: &Value) -> Result<Value> {
     )
 }
 
-async fn intent(config: &Value, payload: &Value, message: &str) -> Value {
+async fn intent(config: &Value, payload: &Value, message: &str) -> Result<Value, Value> {
     let provider = config["llm"]["provider"].as_str().unwrap_or("lm_studio");
-    let result = completion(
-        provider,
-        &config["llm"][provider],
-        payload,
-        message,
-        INTENT,
-        256,
-    )
-    .await;
-    if let Ok(text) = result {
-        for (offset, _) in text.match_indices('{') {
-            let mut parser =
-                serde_json::Deserializer::from_str(&text[offset..]).into_iter::<Value>();
-            if let Some(Ok(value)) = parser.next()
-                && matches!(value["type"].as_str(), Some("chat" | "search"))
-            {
-                return value;
+    let settings = &config["llm"][provider];
+    if settings["model"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .is_empty()
+    {
+        return Err(json!({"type":"warning","code":"assistant_no_model"}));
+    }
+    let text = completion(provider, settings, payload, message, INTENT, 256)
+        .await
+        .map_err(|error| {
+            json!({"type":"warning","code":"assistant_unavailable",
+                           "provider_status":provider_status(&error)})
+        })?;
+    for (offset, _) in text.match_indices('{') {
+        let mut parser = serde_json::Deserializer::from_str(&text[offset..]).into_iter::<Value>();
+        if let Some(Ok(value)) = parser.next() {
+            match value["type"].as_str() {
+                Some("chat") => return Ok(value),
+                Some("search")
+                    if value["keywords"]
+                        .as_str()
+                        .is_some_and(|s| !s.trim().is_empty())
+                        || value["keywords"].as_array().is_some_and(|words| {
+                            words
+                                .iter()
+                                .take(12)
+                                .any(|word| word.as_str().is_some_and(|s| !s.trim().is_empty()))
+                        }) =>
+                {
+                    return Ok(value);
+                }
+                _ => {}
             }
         }
     }
-    json!({"type":"search","keywords":[message]})
+    Err(json!({"type":"warning","code":"assistant_invalid_intent"}))
 }
 
 async fn completion(
@@ -554,10 +598,9 @@ async fn completion(
         Duration::from_secs(25),
     )
     .await?;
-    ensure!(
-        (200..300).contains(&response.status),
-        "Provider rejected assistant request"
-    );
+    if !(200..300).contains(&response.status) {
+        return Err(ProviderStatus(response.status).into());
+    }
     completion_text(&response.data)
 }
 

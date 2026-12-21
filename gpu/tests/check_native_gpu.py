@@ -6,7 +6,7 @@ from contextlib import closing, contextmanager
 import json
 import math
 import os
-from subprocess import Popen, TimeoutExpired
+from subprocess import Popen, TimeoutExpired, run
 if os.name == "nt":
     from subprocess import CREATE_NO_WINDOW
 from pathlib import Path
@@ -75,7 +75,9 @@ def until(check, seconds=90):
 def fixture(root):
     paths = []
     for i, hz in enumerate((220, 300, 440, 660, 880, 1320)):
-        dest = root / f"spectral_{i:02}.wav"
+        folder = root / ("selected folder" if i in (2, 3) else "other folder")
+        folder.mkdir(exist_ok=True)
+        dest = folder / f"spectral_{i:02}.wav"
         pcm = array("h", (int(12000 * math.sin(2 * math.pi * hz * t / 16000)) for t in range(20000)))
         if sys.byteorder != "little":
             pcm.byteswap()
@@ -114,6 +116,13 @@ def artifacts(profile):
         """)}
 
 
+def manifests(folder):
+    with closing(sqlite3.connect(folder / "db/soundbot.db")) as db:
+        return dict(db.execute("""
+            SELECT kind,collection_name FROM index_manifests WHERE project_id='default'
+        """))
+
+
 def check(native, gpu, temp):
     profile = temp / "profile"
     source = temp / "external-indices"
@@ -121,11 +130,22 @@ def check(native, gpu, temp):
     logs = temp / "logs"
     logs.mkdir()
     env = {**os.environ, "SOUNDBOT_USER_DATA_DIR": str(profile), "SOUNDBOT_DATA_DIR": str(source),
-           "SOUNDBOT_IPC_TOKEN": TOKEN, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
+           "SOUNDBOT_IPC_TOKEN": TOKEN, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
+           "PYTHONIOENCODING": "utf-8"}
+    destination = temp / "迁移 target"
+    destination.mkdir()
+
+    def switch(*args, success=True):
+        reply = run([*gpu, "--native-storage", *args], env=env, capture_output=True,
+                    encoding="utf-8", timeout=45)
+        assert (reply.returncode == 0) == success, (reply.stdout, reply.stderr)
+        return json.loads(reply.stdout)
+
+    gpu_command = [*gpu, "--native-gpu"]
     paths = fixture(temp)
     with service([native, "--native-service"], env, logs / "native.log") as (rust, native_port):
         env["SOUNDBOT_NATIVE_BACKEND_PORT"] = str(native_port)
-        with mcp_port() as http_port, service(gpu, env, logs / "gpu.log") as (worker, _):
+        with mcp_port() as http_port, service(gpu_command, env, logs / "gpu.log") as (worker, _):
             def status():
                 return request(worker, "GET", "/status", params={"project_id": "default"})
             try:
@@ -160,6 +180,73 @@ def check(native, gpu, temp):
                 assert Path(exported["output_path"]).is_file()
                 assert found["results"][0]["file_id"] == asset, found
                 until(lambda: {v[0] for v in artifacts(profile).values()} == {"ready"})
+                query = {"query": "sine tone", "project_id": "default", "threshold": 0, "page_size": 1}
+                folder = str(Path(paths[2]).parent)
+                folder_scope = {"folder": folder}
+                first = request(worker, "POST", "/search", json={**query, "scope": folder_scope})
+                second = request(worker, "POST", "/search", json={
+                    **query, "scope": folder_scope, "page": first["next_cursor"]
+                })
+                assert first["total"] == second["total"] == 2 and not second["next_cursor"]
+                assert {row["filename"] for page in (first, second) for row in page["files"]} == {
+                    "spectral_02.wav", "spectral_03.wav"
+                }
+                filtered = request(worker, "POST", "/search", json={
+                    **query, "scope": {**folder_scope, "tag": "共享目录"}
+                })
+                assert [row["id"] for row in filtered["files"]] == [asset], filtered
+                assert filtered["total"] == 1
+                empty = request(worker, "POST", "/search", json={
+                    **query, "scope": {**folder_scope, "tag": "共享目录", "favorite": True}
+                })
+                assert empty == {"files": [], "total": 0, "next_cursor": None}
+                group = request(rust, "POST", "/api/v1/projects/default/folders",
+                                json={"name": "CUDA scope"})["folder_id"]
+                for action, value in [("group", group), ("favorite", True)]:
+                    request(rust, "POST", "/api/v1/projects/default/catalog/update",
+                            json={"ids": [asset], "action": action, "value": value})
+                scoped = request(worker, "POST", "/search", json={
+                    **query, "scope": {**folder_scope, "tag": "共享目录", "group": group, "favorite": True}
+                })
+                assert [row["id"] for row in scoped["files"]] == [asset], scoped
+                until(lambda: {v[0] for v in artifacts(profile).values()} == {"ready"})
+
+                previous = manifests(profile)
+                rebuild = request(worker, "POST", "/rebuild", json={"project_id": "default"})["job_id"]
+                job_path = f"/api/v1/jobs/{rebuild}"
+                terminal = {"completed", "failed", "cancelled"}
+                during = request(worker, "POST", "/search", json={**query, "scope": folder_scope})
+                assert during["total"] == 2
+                until(lambda: request(rust, "GET", job_path)["state"] in terminal)
+                job = request(rust, "GET", job_path)
+                assert job["state"] == "completed", job
+                published = manifests(profile)
+                assert len(previous) == len(published) == 2
+                assert all(previous[kind] != published[kind] for kind in previous), published
+                assert request(worker, "POST", "/search", json={**query, "scope": folder_scope})["total"] == 2
+                unavailable = Path(paths[2])
+                held = unavailable.with_suffix(".held")
+                unavailable.rename(held)
+                try:
+                    interrupted_rebuild = request(worker, "POST", "/rebuild", json={
+                        "project_id": "default"
+                    })["job_id"]
+                    failed_path = f"/api/v1/jobs/{interrupted_rebuild}"
+                    until(lambda: request(rust, "GET", failed_path)["state"] in terminal)
+                    failed = request(rust, "GET", failed_path)
+                    assert failed["state"] == "failed", failed
+                    assert manifests(profile) == published
+                finally:
+                    held.rename(unavailable)
+                # A manual rebuild failure must not block later automatic work.
+                [retagged] = asyncio.run(tools(http_port, [("update_sound_tags", {
+                    "project_id": "default", "file_id": asset, "tags": ["共享目录", "重建后续跑"], "mode": "replace"
+                })]))
+                assert retagged["updated"] == 1
+                until(lambda: (job := status()["job"]) and job["kind"] == "index_auto_native_catalog"
+                      and job["state"] == "completed")
+                assert {v[0] for v in artifacts(profile).values()} == {"ready"}
+                assert "in use" in switch("--to", str(destination), success=False)["error"]
             except BaseException:
                 print(status(), file=sys.stderr)
                 print((logs / "gpu.log").read_text(encoding="utf-8", errors="replace"), file=sys.stderr)
@@ -170,16 +257,44 @@ def check(native, gpu, temp):
         with closing(sqlite3.connect(profile / "db/soundbot.db")) as db, db:
             db.executemany("UPDATE file_artifacts SET state='processing' WHERE file_uuid=? AND kind=?",
                            interrupted)
-        with service(gpu, env, logs / "gpu-restart.log") as (worker, _):
+        with service(gpu_command, env, logs / "gpu-restart.log") as (worker, _):
             until(lambda: {v[0] for v in artifacts(profile).values()} == {"ready"})
             after = artifacts(profile)
             assert {key for key in before if before[key] != after[key]} == interrupted
             assert request(worker, "GET", "/status")["mcp"]["running"]
-        print(json.dumps({"catalog": str(profile / "db/soundbot.db"), "wavs": len(paths),
-                          "device": result["device"], "keyword_and_clap": True,
-                          "mcp_import_tag_search_export": True, "restored": len(interrupted),
-                          "unchanged_artifacts": len(before) - len(interrupted),
-                          "external_index": (source / "chroma_projects").is_dir()}, ensure_ascii=False))
+            assert manifests(profile) == published
+    moved = switch("--to", str(destination))
+    target = Path(moved["catalog"])
+    assert moved["previous"] == {"catalog": str(profile), "vectors": str(source)}
+    assert target == Path(moved["vectors"]) == destination / "SoundBot Library"
+    assert artifacts(target) == artifacts(profile)
+    assert manifests(target) == published
+    assert (source / "chroma_projects").is_dir() and (target / "chroma_projects").is_dir()
+    conflict = temp / "existing"
+    (conflict / "SoundBot Library").mkdir(parents=True)
+    assert "已存在" in switch("--to", str(conflict), success=False)["error"]
+    assert switch("--status")["catalog"] == str(target)
+    with service([native, "--native-service"], env, logs / "native-moved.log") as (rust, native_port):
+        env["SOUNDBOT_NATIVE_BACKEND_PORT"] = str(native_port)
+        with service(gpu_command, env, logs / "gpu-moved.log") as (worker, _):
+            until(lambda: request(worker, "GET", "/status")["model_loaded"])
+            assert request(worker, "POST", "/search", json={**query, "scope": folder_scope})["total"] == 2
+            assert request(rust, "GET", "/api/v1/projects/default/catalog", params={
+                "q": "spectral_02"
+            })["files"][0]["id"] == asset
+    restored = switch("--rollback")
+    assert restored["catalog"] == str(profile) and restored["vectors"] == str(source)
+    assert Path(restored["previous"]["catalog"]) == target
+    assert manifests(target) == manifests(profile) == published
+    with service([native, "--native-service"], env, logs / "native-rollback.log") as (rust, native_port):
+        env["SOUNDBOT_NATIVE_BACKEND_PORT"] = str(native_port)
+        with service(gpu_command, env, logs / "gpu-rollback.log") as (worker, _):
+            until(lambda: request(worker, "GET", "/status")["model_loaded"])
+            assert request(worker, "POST", "/search", json={**query, "scope": folder_scope})["total"] == 2
+    print(json.dumps({"wavs": len(paths), "device": result["device"], "keyword_and_clap": True,
+                      "mcp_import_tag_search_export": True, "restored": len(interrupted),
+                      "unchanged_artifacts": len(before) - len(interrupted),
+                      "scoped_pagination": True, "rebuild": True, "storage_round_trip": True}))
 
 
 if __name__ == "__main__":
@@ -189,4 +304,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
     gpu = [str(args.gpu_executable.resolve())] if args.gpu_executable else [sys.executable, str(GPU_SOURCE)]
     with TemporaryDirectory(prefix="soundbot-native-gpu-") as directory:
-        check(str(args.native.resolve()), [*gpu, "--native-gpu"], Path(directory))
+        check(str(args.native.resolve()), gpu, Path(directory))

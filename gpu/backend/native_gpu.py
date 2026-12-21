@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, suppress
 import hmac
 import json
 import logging
@@ -13,20 +13,67 @@ import sqlite3
 import threading
 
 from fastapi import FastAPI, HTTPException, Request
+from pydantic import BaseModel
 
 import config
 from core import database
 from core.mcp_service import MCPService, MCPSettings
-from core.storage_paths import directory_lock
+from core.storage_paths import directory_lock, native_storage_paths
 from models.schemas import SearchRequest
 
 log = logging.getLogger(__name__)
 VECTOR_KINDS = ("audio_vector", "text_vector")
 
+
+class CatalogScope(BaseModel):
+    folder: str | None = None
+    group: str | None = None
+    tag: str | None = None
+    ucs: str | None = None
+    filename_category: str | None = None
+    favorite: bool = False
+
+
+class CatalogSearch(SearchRequest):
+    scope: CatalogScope | None = None
+
+
+class IndexRequest(BaseModel):
+    project_id: str
+
 # Rust owns file and project mutations. Enqueue vector work in the transaction
 # that changes an asset, so a process exit between the mutation and polling
 # the queue cannot strand an unindexed file.
 QUEUE_SQL = """
+CREATE TABLE IF NOT EXISTS gpu_catalog_revisions(
+    project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS gpu_catalog_insert AFTER INSERT ON files
+BEGIN
+    INSERT INTO gpu_catalog_revisions VALUES(new.project_id,1)
+    ON CONFLICT(project_id) DO UPDATE SET revision=revision+1;
+END;
+CREATE TRIGGER IF NOT EXISTS gpu_catalog_delete AFTER DELETE ON files
+BEGIN
+    INSERT INTO gpu_catalog_revisions SELECT old.project_id,1
+    WHERE EXISTS (SELECT 1 FROM projects WHERE id=old.project_id)
+    ON CONFLICT(project_id) DO UPDATE SET revision=revision+1;
+END;
+CREATE TRIGGER IF NOT EXISTS gpu_catalog_update AFTER UPDATE OF
+    path,filename,tags,source_fingerprint,missing,title,description,user_title,user_description,
+    ucs,keywords,duration,sample_rate,channels,file_size ON files
+WHEN old.path IS NOT new.path OR old.filename IS NOT new.filename OR old.tags IS NOT new.tags
+    OR old.source_fingerprint IS NOT new.source_fingerprint OR old.missing IS NOT new.missing
+    OR old.title IS NOT new.title OR old.description IS NOT new.description
+    OR old.user_title IS NOT new.user_title OR old.user_description IS NOT new.user_description
+    OR old.ucs IS NOT new.ucs OR old.keywords IS NOT new.keywords OR old.duration IS NOT new.duration
+    OR old.sample_rate IS NOT new.sample_rate OR old.channels IS NOT new.channels
+    OR old.file_size IS NOT new.file_size
+BEGIN
+    INSERT INTO gpu_catalog_revisions VALUES(new.project_id,1)
+    ON CONFLICT(project_id) DO UPDATE SET revision=revision+1;
+END;
 CREATE TRIGGER IF NOT EXISTS soundbot_vector_insert AFTER INSERT ON files
 WHEN new.missing=0
 BEGIN
@@ -92,8 +139,26 @@ class NativeCatalog(database.DatabaseManager):
             cursor.execute("""
                 UPDATE jobs SET state='failed',stage='interrupted',
                     error_code='job_interrupted',updated_at=CURRENT_TIMESTAMP
-                WHERE kind LIKE 'index_auto_%' AND state IN ('pending','running')
+                WHERE (kind LIKE 'index_auto_%' OR kind='index_gpu_rebuild') AND state IN ('pending','running')
             """)
+
+    def catalog_revision(self, project_id):
+        with self.get_cursor() as cursor:
+            row = cursor.execute("""
+                SELECT revision FROM gpu_catalog_revisions WHERE project_id=?
+            """, (project_id,)).fetchone()
+            return row[0] if row else 0
+
+    @contextmanager
+    def publish_rebuild(self, project_id, revision):
+        with self.transaction():
+            if not self.get_project(project_id) or self.catalog_revision(project_id) != revision:
+                raise RuntimeError("重建期间音效库有变更，现有索引已保留。请重新重建。")
+            self._local.publishing_rebuild = True
+            try:
+                yield
+            finally:
+                self._local.publishing_rebuild = False
 
     def update_audio_metadata(self, project_id, file_uuid, metadata):
         # The indexer can use a fresh probe for inference on old rows. Rust
@@ -105,6 +170,11 @@ class NativeCatalog(database.DatabaseManager):
                            error_code=None, error_message=None):
         if kind not in VECTOR_KINDS:
             raise ValueError(f"Unexpected GPU artifact: {kind}")
+        if getattr(self._local, "publishing_rebuild", False):
+            return super().set_artifact_state(
+                project_id, file_uuid, kind, state, source_fingerprint=source_fingerprint,
+                engine_fingerprint=engine_fingerprint, error_code=error_code, error_message=error_message,
+            )
         with self.get_cursor() as cursor:
             cursor.execute("""
                 UPDATE file_artifacts SET state=?, source_fingerprint=coalesce(?,source_fingerprint),
@@ -134,7 +204,8 @@ class NativeCatalog(database.DatabaseManager):
             rows = cursor.execute("""
                 SELECT file_uuid AS id,filename,path,duration,sample_rate,channels,format,
                     file_size AS size,coalesce(user_title,title) AS title,
-                    coalesce(user_description,description) AS description,tags,ucs,favorite,canonical_path
+                    coalesce(user_description,description) AS description,tags,ucs,favorite,canonical_path,
+                    source_fingerprint,probe_error
                 FROM files WHERE project_id=? AND missing=0
                     AND file_uuid IN (SELECT value FROM json_each(?))
             """, (project_id, json.dumps(ids))).fetchall()
@@ -150,7 +221,8 @@ class NativeCatalog(database.DatabaseManager):
 def create_app(backend, port):
     profile = config.get_user_data_dir()
     token = os.environ["SOUNDBOT_IPC_TOKEN"]
-    path = profile / "db" / "soundbot.db"
+    catalog, vectors = native_storage_paths(profile)
+    path = catalog / "db" / "soundbot.db"
     state = {"loading": True, "paused": False, "error": None, "embedder": None}
     stopping = asyncio.Event()
     model = None
@@ -198,7 +270,8 @@ def create_app(backend, port):
             if not state["paused"]:
                 for project in model.pending_projects(first_pass):
                     job = model.get_index_job(project)
-                    if not first_pass and job and job["error_code"] == "index_job_failed":
+                    if (not first_pass and job and job["kind"].startswith("index_auto_")
+                            and job["error_code"] == "index_job_failed"):
                         continue  # An incompatible engine or failed storage needs attention.
                     backend._schedule_project_reconcile(project, VECTOR_KINDS, reason="native_catalog")
                 first_pass = False
@@ -210,7 +283,7 @@ def create_app(backend, port):
         nonlocal model
         import soundbot_mcp
 
-        with directory_lock(config.get_data_dir()):
+        with directory_lock(vectors):
             model = NativeCatalog(str(path))
             database._db_manager = model
             soundbot_mcp.native_search = search
@@ -254,8 +327,20 @@ def create_app(backend, port):
         }
 
     @app.post("/search")
-    async def search_catalog(query: SearchRequest):
-        result = await search(query)
+    async def search_catalog(query: CatalogSearch):
+        scope = query.scope.model_dump(exclude_defaults=True) if query.scope else {}
+        if scope:
+            from soundbot_mcp import _native_request, _project_route
+
+            if not state["embedder"]:
+                raise HTTPException(503, state["error"] or "CLAP 正在加载")
+            ids = (await _native_request(int(os.environ["SOUNDBOT_NATIVE_BACKEND_PORT"]), "POST",
+                                        _project_route(query.project_id) + "/catalog/scope", scope))["ids"]
+            if not ids:
+                return {"files": [], "total": 0, "next_cursor": None}
+            result = await backend.search_audio_in_scope(query, ids)
+        else:
+            result = await search(query)
         rows = model.search_rows(query.project_id, [item.audio_file.id for item in result.results])
         return {"files": rows, "total": result.total,
                 "next_cursor": query.page + 1 if query.page < result.total_pages else None}
@@ -268,9 +353,36 @@ def create_app(backend, port):
             with model.get_cursor() as cursor:
                 cursor.execute("""
                     UPDATE jobs SET cancel_requested=1
-                    WHERE kind LIKE 'index_auto_%' AND state IN ('pending','running')
+                    WHERE (kind LIKE 'index_auto_%' OR kind='index_gpu_rebuild') AND state IN ('pending','running')
                 """)
         return {"paused": state["paused"]}
+
+    @app.post("/rebuild")
+    async def rebuild(selection: IndexRequest):
+        if not state["embedder"]:
+            raise HTTPException(503, "CLAP 模型尚未就绪")
+        project = selection.project_id
+        if not database.is_safe_project_id(project) or not model.get_project(project):
+            raise HTTPException(404, "未找到音效库")
+        active = backend._automatic_index_tasks.get(project)
+        if active and not active["task"].done():
+            raise HTTPException(409, "请等待当前索引任务结束或先暂停")
+        state["paused"] = False
+        revision = model.catalog_revision(project)
+        job_id = model.create_job(project, "index_gpu_rebuild")
+
+        async def run_rebuild():
+            try:
+                await backend._repair_index_task(
+                    job_id, project, list(VECTOR_KINDS), "rebuild",
+                    activation=lambda: model.publish_rebuild(project, revision),
+                )
+            finally:
+                backend._automatic_index_tasks.pop(project, None)
+
+        task = asyncio.create_task(run_rebuild())
+        backend._automatic_index_tasks[project] = {"task": task, "job_id": job_id, "kinds": VECTOR_KINDS}
+        return {"job_id": job_id}
 
     @app.post("/mcp")
     async def configure_mcp(settings: MCPSettings, request: Request):

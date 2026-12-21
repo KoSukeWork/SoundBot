@@ -59,6 +59,13 @@ async function invokeAIConfig(action, payload) {
 
 // 安全地暴露 API 给前端
 contextBridge.exposeInMainWorld('electronAPI', {
+  storage: {
+    async request(action) {
+      const result = await ipcRenderer.invoke('native-storage', action);
+      if (result?.[BACKEND_ERROR_SENTINEL]) throw createRendererError(result.error);
+      return result;
+    }
+  },
   gpu: {
     async request(action, data) {
       const result = await ipcRenderer.invoke('gpu-worker', action, data);

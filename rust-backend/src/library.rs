@@ -35,6 +35,7 @@ const AUTOMATION_SCHEMA: &str = include_str!("automation_v9.sql");
 #[derive(Clone)]
 pub struct Library {
     database: PathBuf,
+    profile: PathBuf,
     pub(crate) ucs: Arc<crate::ucs::Workbook>,
     _instance_lock: Arc<ProfileLock>,
 }
@@ -102,7 +103,21 @@ impl Library {
             data.is_absolute(),
             "Expected an absolute SoundBot data directory"
         );
-        let directory = data.join("db");
+        let storage_settings = data.join("native-storage.json");
+        let storage = if storage_settings.try_exists()? {
+            let storage: Value = serde_json::from_slice(&fs::read(storage_settings)?)?;
+            let path = storage["catalog"].as_str().context("Missing catalog storage path")?;
+            let path = PathBuf::from(path);
+            ensure!(
+                path.is_absolute() && path.join("db/soundbot.db").is_file(),
+                "SoundBot catalog storage is unavailable: {}",
+                path.display()
+            );
+            path
+        } else {
+            data.to_owned()
+        };
+        let directory = storage.join("db");
         fs::create_dir_all(&directory)?;
         let lock = fs::OpenOptions::new()
             .write(true)
@@ -119,6 +134,7 @@ impl Library {
         }
         let library = Self {
             database,
+            profile: data.to_owned(),
             ucs: Arc::new(crate::ucs::Workbook::for_profile(data)),
             _instance_lock: instance_lock,
         };
@@ -131,8 +147,12 @@ impl Library {
         &self.database
     }
 
+    pub fn profile(&self) -> &Path {
+        &self.profile
+    }
+
     pub fn playback_cache(&self) -> PathBuf {
-        self.database.with_file_name("rust-playback-cache")
+        self.profile.join("db/rust-playback-cache")
     }
 
     pub(crate) fn connect(&self) -> Result<Connection> {

@@ -212,6 +212,15 @@ impl Catalog {
             .is_empty())
     }
 
+    pub fn scope_ids(&self, project: &str, search: &Search) -> Result<Value> {
+        let bounds = search.folder.as_deref().filter(|path| !path.is_empty()).map(folder_bounds);
+        let mut predicates = vec!["f.project_id=?", "f.missing=0"];
+        let mut parameters = vec![Text(project)];
+        add_catalog_filters(search, bounds.as_ref(), &mut predicates, &mut parameters)?;
+        let query = format!("SELECT f.file_uuid FROM files f WHERE {} ORDER BY f.id", predicates.join(" AND "));
+        self.connect()?.query(&query, &parameters).map(|ids| json!({"ids":ids}))
+    }
+
     pub fn find(&self, project: &str, search: &Search) -> Result<Value> {
         self.find_page(project, search, 0)
     }
@@ -612,32 +621,13 @@ fn find(db: &Connection, request: &CatalogRequest) -> Result<Value> {
     db.read_transaction(|| find_in_snapshot(db, request))
 }
 
-fn find_in_snapshot(db: &Connection, request: &CatalogRequest) -> Result<Value> {
-    let search = &request.search;
-    let expression = request.expression.as_str();
-    let limit = search.limit.unwrap_or(100).clamp(1, 200);
-    let mut predicates = vec!["f.project_id=?"];
-    let mut parameters = vec![Text(&request.project)];
-    if let Some(file_id) = &request.file_id {
-        predicates.push("f.file_uuid=?");
-        parameters.push(Text(file_id));
-    }
-    let (source, score) = if expression.is_empty() {
-        ("files f", "0.0")
-    } else {
-        predicates.push("library_search MATCH ?");
-        parameters.push(Text(expression));
-        (
-            "files f JOIN library_search ON library_search.rowid=f.id",
-            "bm25(library_search,10,3,6,8,9,3,1)",
-        )
-    };
-    let bounds = search
-        .folder
-        .as_ref()
-        .filter(|value| !value.is_empty())
-        .map(|value| folder_bounds(value));
-    if let Some((low, high)) = &bounds {
+fn add_catalog_filters<'a>(
+    search: &'a Search,
+    bounds: Option<&'a (String, String)>,
+    predicates: &mut Vec<&'static str>,
+    parameters: &mut Vec<crate::sqlite::Parameter<'a>>,
+) -> Result<()> {
+    if let Some((low, high)) = bounds {
         predicates.push("f.canonical_path>=? AND f.canonical_path<?");
         parameters.push(Text(low));
         parameters.push(Text(high));
@@ -685,6 +675,31 @@ fn find_in_snapshot(db: &Connection, request: &CatalogRequest) -> Result<Value> 
             parameters.push(Real(value));
         }
     }
+    Ok(())
+}
+
+fn find_in_snapshot(db: &Connection, request: &CatalogRequest) -> Result<Value> {
+    let search = &request.search;
+    let expression = request.expression.as_str();
+    let limit = search.limit.unwrap_or(100).clamp(1, 200);
+    let mut predicates = vec!["f.project_id=?"];
+    let mut parameters = vec![Text(&request.project)];
+    if let Some(file_id) = &request.file_id {
+        predicates.push("f.file_uuid=?");
+        parameters.push(Text(file_id));
+    }
+    let (source, score) = if expression.is_empty() {
+        ("files f", "0.0")
+    } else {
+        predicates.push("library_search MATCH ?");
+        parameters.push(Text(expression));
+        (
+            "files f JOIN library_search ON library_search.rowid=f.id",
+            "bm25(library_search,10,3,6,8,9,3,1)",
+        )
+    };
+    let bounds = search.folder.as_deref().filter(|path| !path.is_empty()).map(folder_bounds);
+    add_catalog_filters(search, bounds.as_ref(), &mut predicates, &mut parameters)?;
 
     let (key, direction) = if expression.is_empty() {
         match search.sort.as_deref() {

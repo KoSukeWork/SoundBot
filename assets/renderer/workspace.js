@@ -44,7 +44,9 @@
     let effectsPreviewTimer;
     let renderedWave;
     const waveDuration = () => Math.max(state.selected?.duration || 0, renderedWave?.duration || 0);
-    const auditionEnd = () => Math.max(state.range?.[1] ?? state.selected?.duration ?? 0, renderedWave?.duration || 0);
+    let seekOutsideRange = false;
+    const playbackRange = () => seekOutsideRange ? null : state.range;
+    const auditionEnd = () => Math.max(playbackRange()?.[1] ?? state.selected?.duration ?? 0, renderedWave?.duration || 0);
     let libraryRevision = 0;
     let directoryRevision = 0;
     let treeView;
@@ -82,6 +84,9 @@
     const ROW = 52;
     let gpuStatus = null;
     let clapSearchEnabled = false;
+    let autoplay = localStorage.getItem('soundbot_autoplay') !== 'false';
+    let keyboardPlayback;
+    let navigationPending = false;
     const route = (part = '', id = state.library?.id) => `/api/v1/projects/${encodeURIComponent(id || 'default')}${part}`;
     const fileRoute = (id, part, params = {}) => `/api/v1/files/${encodeURIComponent(id)}/${part}?${new URLSearchParams({ project_id: state.library.id, ...params })}`;
     const say = message => {
@@ -162,7 +167,7 @@
     function stop(reset = false) {
         if (playback.active && !reset) state.position = playback.currentTime();
         playback.stop();
-        if (reset) { state.position = 0; renderedWave = null; }
+        if (reset) { state.position = 0; renderedWave = null; seekOutsideRange = false; }
         syncTransport();
     }
 
@@ -184,8 +189,8 @@
             return playback.playSource(api.url(`/api/v1/automation/admin/results/${item.automation_result}/source`),
                 state.position, () => { state.position = 0; syncTransport(); }, item.channels || 2);
         }
-        const range = state.range;
-        const edits = currentClip();
+        const range = playbackRange();
+        const edits = currentClip(range);
         const masterEffects = libraryEffects ? fx().enabled(libraryEffects, true) : [];
         const processed = range || edits?.gain || edits?.fade_in || edits?.fade_out || masterEffects.length;
         const offset = processed ? Math.max(range?.[0] || 0, state.position) : state.position;
@@ -232,10 +237,10 @@
         } else attempt(isSourceEditing() ? playLibrary : () => timeline()?.play());
     }
 
-    function currentClip() {
+    function currentClip(range = state.range) {
         const item = state.selected;
         if (!item?.duration || item.missing || item.automation_result) return null;
-        const [offset, end] = state.range || [0, item.duration];
+        const [offset, end] = range || [0, item.duration];
         const duration = end - offset;
         if (duration <= 0.001) return null;
         return { file_id: item.id, offset, duration, start: 0,
@@ -434,6 +439,7 @@
     }
 
     function updateRange() {
+        seekOutsideRange = false;
         renderedWave = null;
         showRange();
         positionRangeHandles();
@@ -479,6 +485,7 @@
     }
 
     async function select(item, play = false) {
+        clearTimeout(keyboardPlayback);
         keepClip();
         previewRevision++;
         peakRequest?.abort();
@@ -860,8 +867,6 @@
                 }
                 if (!state.range || state.range[1] - state.range[0] <= 0.001) {
                     state.range = null;
-                } else {
-                    state.position = state.range[0];
                 }
                 updateRange();
             }
@@ -1093,8 +1098,7 @@
     }
 
     function useClap(params) {
-        return Boolean(gpuStatus?.model_loaded && clapSearchEnabled && params.get('q')
-            && state.view !== 'fav' && Object.keys(state.filter).length === 0);
+        return Boolean(gpuStatus?.model_loaded && clapSearchEnabled && params.get('q'));
     }
 
     const catalogKey = () => {
@@ -1110,7 +1114,8 @@
                 project_id: state.library.id, query: params.get('q'),
                 top_k: 1000, page: cursor || 1, page_size: limit,
                 format: params.get('format') || undefined, channels: numeric('channels'),
-                min_duration: numeric('min_duration'), max_duration: numeric('max_duration')
+                min_duration: numeric('min_duration'), max_duration: numeric('max_duration'),
+                scope: { ...state.filter, favorite: params.get('favorite') === 'true' }
             });
         }
         params.set('limit', limit);
@@ -1314,9 +1319,21 @@
                 const handle = waveHandle = el('button', null, 'wave-drag');
                 handle.type = 'button';
                 handle.append(thumb);
-                bindAudioDrag(handle, () => wholeDrag(item));
+                bindAudioDrag(handle, () => wholeDrag(item), null, false, row);
             }
             name.append(check, coverNode, waveHandle, el('span', item.title || item.filename, 'file-title'));
+            const reveal = el('button', '↗', 'row-reveal');
+            reveal.type = 'button';
+            reveal.onclick = event => {
+                event.stopPropagation();
+                attempt(() => desktop.revealFile(item.path));
+            };
+            const revealLabel = t('在文件管理器中显示');
+            reveal.title = revealLabel;
+            reveal.setAttribute('aria-label', revealLabel);
+            reveal.ondblclick = event => event.stopPropagation();
+            reveal.disabled = item.missing;
+            name.append(reveal);
             row.append(name, el('span', fmt(item.duration), 'meta'),
                 el('span', item.sample_rate ? `${item.sample_rate / 1000}k` : '—', 'meta'),
                 el('span', item.channels === 1 ? 'M' : item.channels === 2 ? 'ST' : item.channels || '—', 'meta'),
@@ -1324,9 +1341,10 @@
                 el('span', t(item.missing ? '离线' : item.probe_error ? '读取异常' : item.favorite ? '已收藏' : ''), 'state'));
             row.title = item.path;
             row.onclick = () => {
-                if (state.selected?.id !== item.id) attempt(() => select(item, true));
-                else if (!playback.active) attempt(playLibrary);
+                if (state.selected?.id !== item.id) attempt(() => select(item, autoplay));
+                else if (autoplay && !playback.active) attempt(playLibrary);
             };
+            row.ondblclick = () => { if (!autoplay) attempt(() => select(item, true)); };
             rowPool.set(item, { node: row, canvas: thumb, cover: coverNode, checkbox: check, leftAt: 0 });
             canvasesToPaint.push(thumb);
             parts.push(row);
@@ -2738,13 +2756,15 @@
         requestDawDrag(drag);
     }
 
-    function bindAudioDrag(handle, editForDrag, openEditor, dawOnly = false) {
+    function bindAudioDrag(handle, editForDrag, openEditor, dawOnly = false, surface = handle) {
         handle.dataset.audioDrag = '';
         handle.title = t(dawOnly ? '拖出到 DAW' : '拖动音频到 DAW 或工作台');
         handle.setAttribute('aria-label', handle.title);
-        handle.ondragstart = event => event.preventDefault();
-        handle.onpointerdown = event => {
+        surface.ondragstart = event => event.preventDefault();
+        surface.onpointerdown = event => {
             if (event.button !== 0 || !event.isPrimary || clipDrag) return;
+            const control = event.target.closest('button, input, a, select, textarea, [contenteditable]');
+            if (control && control !== handle) return;
             const edit = editForDrag();
             if (edit && state.library) audioPress = {
                 edit, dawOnly, library: state.library.id, pointer: event.pointerId,
@@ -3176,7 +3196,7 @@
             $(`settings-${item.dataset.settings}`).classList.toggle('hidden', !active);
         }
         if (category === 'vst') await fx()?.settings();
-        if (category === 'library') await renderLibrarySettings();
+        if (category === 'library') await Promise.all([renderLibrarySettings(), refreshStorageSettings()]);
         if (category === 'library' || category === 'automation') {
             await refreshGpuStatus({ fillForm: true });
         }
@@ -3200,6 +3220,77 @@
         return showSettingsPage('general');
     }
 
+    async function refreshStorageSettings() {
+        if (!desktop.storage) return;
+        const value = await desktop.storage.request('status');
+        $('nativeStorageSettings').classList.toggle('hidden', !value.available);
+        if (!value.available) return;
+        setText($('nativeCatalogPath'), () => t('目录数据库 · {path}', { path: value.catalog }));
+        setText($('nativeVectorPath'), () => t('CLAP 索引 · {path}', { path: value.vectors }));
+        $('nativeRollbackStorage').disabled = !value.previous;
+    }
+
+    async function changeStorage(action) {
+        if (action === 'rollback' && !await confirm(t('回到上一次的数据目录？当前目录和其中的改动会保留。'))) return;
+        const progress = $('nativeStorageProgress');
+        $('nativeMoveStorage').disabled = $('nativeRollbackStorage').disabled = true;
+        setText(progress, () => t('正在迁移音效库…'));
+        try {
+            await desktop.storage.request(action);
+        } finally {
+            api.configure(await desktop.runtime.getConfig());
+            setText(progress, '');
+            $('nativeMoveStorage').disabled = false;
+            await refreshStorageSettings();
+        }
+    }
+
+    async function moveLibrarySelection(key) {
+        if (navigationPending) return;
+        const keyAtStart = catalogKey();
+        let index = state.items.findIndex(item => item.id === state.selected?.id);
+        if (key === 'ArrowDown' && index === state.items.length - 1 && state.cursor) {
+            navigationPending = true;
+            try { await loadItems(false); }
+            finally { navigationPending = false; }
+            if (!isLibrary() || keyAtStart !== catalogKey()) return;
+            index = state.items.findIndex(item => item.id === state.selected?.id);
+        }
+        const next = key === 'Home' ? 0 : key === 'End' ? state.items.length - 1
+            : index < 0 ? 0 : index + (key === 'ArrowDown' ? 1 : -1);
+        const item = state.items[next];
+        if (!item || item.id === state.selected?.id) return;
+        const loading = select(item);
+        const row = state.displayRows.indexOf(item);
+        const rows = $('rows');
+        if (row >= 0 && (row * ROW < rows.scrollTop || (row + 1) * ROW > rows.scrollTop + rows.clientHeight)) {
+            rows.scrollTop = row * ROW;
+        }
+        if (autoplay && !item.missing) {
+            const revision = previewRevision;
+            keyboardPlayback = setTimeout(() => {
+                if (autoplay && isLibrary() && state.selected === item && previewRevision === revision) attempt(playLibrary);
+            }, 125);
+        }
+        await loading;
+    }
+
+    function seekLibrary(key) {
+        const duration = Number(state.selected?.duration);
+        if (!duration) return;
+        clearTimeout(keyboardPlayback);
+        const playing = playback.active;
+        const time = playing ? playback.currentTime() : state.position;
+        const next = key === 'Enter' ? 0 : Math.min(duration, Math.max(0,
+            time + duration * (key === 'ArrowLeft' ? -0.05 : 0.05)));
+        previewRevision++;
+        stop();
+        state.position = next;
+        seekOutsideRange = Boolean(state.range && (next < state.range[0] || next >= state.range[1]));
+        syncTransport();
+        if (playing && next < duration) attempt(playLibrary);
+    }
+
     function syncGpuControls() {
         const chip = $('clapSearch');
         chip.classList.toggle('hidden', !gpuStatus?.available || !isLibrary());
@@ -3220,10 +3311,16 @@
         $('nativeGpuIndexSettings').classList.toggle('hidden', !gpuStatus.available);
         $('nativeGpuMcpSettings').classList.toggle('hidden', !gpuStatus.available);
         $('nativeGpuPause').disabled = !gpuStatus.model_loaded;
+        $('nativeGpuRebuild').disabled = !gpuStatus.model_loaded || !state.library
+            || ['pending', 'running'].includes(gpuStatus.job?.state);
         $('nativeGpuPause').textContent = gpuStatus.paused ? t('继续') : t('暂停');
         const count = gpuStatus.artifacts?.audio_vector;
-        const jobError = gpuStatus.job?.state === 'failed' ? gpuStatus.job.error_message : null;
-        $('nativeGpuStatus').textContent = gpuStatus.error || jobError || (gpuStatus.loading ? t('正在加载 CLAP…')
+        const job = gpuStatus.job;
+        const jobError = job?.state === 'failed' ? job.error_message : null;
+        const rebuilding = job?.kind === 'index_gpu_rebuild' && ['pending', 'running'].includes(job.state);
+        $('nativeGpuStatus').textContent = gpuStatus.error || jobError || (rebuilding
+            ? t('正在重建 CLAP 索引 · {done}/{total}', { done: job.processed, total: job.total })
+            : gpuStatus.loading ? t('正在加载 CLAP…')
             : count ? t('{device} · 已索引 {ready} 条 · 待处理 {pending} 条 · 失败 {failed} 条', {
                 device: gpuStatus.device, ready: count.ready, pending: count.pending + count.stale + count.processing,
                 failed: count.failed
@@ -3288,6 +3385,8 @@
         messages.scrollTop = messages.scrollHeight;
         const current = () => !request.signal.aborted && state.library?.id === library && isLibrary();
         const lockedFolder = window.SoundBotAutomation?.scopedFolder?.() || null;
+        let fallbackReason;
+        const httpStatus = status => Number.isInteger(status) ? ` (HTTP ${status})` : '';
         const showResults = async (text, folder = lockedFolder) => {
             if (!current()) return;
             const query = Array.from(text.trim()).slice(0, 300).join('');
@@ -3306,13 +3405,17 @@
                 return;
             }
             const count = state.total;
-            setText(bubble, () => count ? t('相关素材：{count}', { count }) : t('找不到相关素材'));
+            setText(bubble, () => {
+                const result = count ? t('相关素材：{count}', { count }) : t('找不到相关素材');
+                return fallbackReason ? `${fallbackReason()}\n${t('已用原文检索')} · ${result}` : result;
+            });
         };
-        let reader;
+        let reader, failureStatus;
         try {
             try {
                 await desktop.aiConfig.prepareChat();
             } catch {
+                fallbackReason = () => t('无法连接助手模型');
                 await showResults(message, lockedFolder);
                 return;
             }
@@ -3324,7 +3427,10 @@
                     ...(lockedFolder ? { folder: lockedFolder } : {})
                 })
             });
-            if (!response.ok) throw new Error('助手请求失败');
+            if (!response.ok) {
+                failureStatus = response.status;
+                throw new Error('助手请求失败');
+            }
             reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
             let pending = '';
             while (current()) {
@@ -3339,6 +3445,16 @@
                     const data = line.slice(5).trim();
                     if (data === '[DONE]') break;
                     const event = JSON.parse(data);
+                    if (event.type === 'warning') {
+                        fallbackReason = () => {
+                            const reason = {
+                                assistant_no_model: '尚未配置助手模型',
+                                assistant_invalid_intent: '助手模型返回的检索意图无效'
+                            }[event.code] || '无法连接助手模型';
+                            return t(reason) + httpStatus(event.provider_status);
+                        };
+                        setText(bubble, fallbackReason);
+                    }
                     if (event.type === 'catalog_query' && event.project_id === library) {
                         await showResults(event.query, event.folder ?? lockedFolder);
                         return;
@@ -3347,13 +3463,16 @@
                         setText(bubble, event.content);
                         return;
                     }
-                    if (event.type === 'error') throw new Error('助手请求失败');
+                    if (event.type === 'error') {
+                        failureStatus = event.provider_status;
+                        throw new Error('助手请求失败');
+                    }
                 }
             }
             if (current()) throw new Error('助手请求失败');
         } catch (error) {
             if (!current()) return;
-            setText(bubble, () => `${t('助手请求失败')} · ${t('使用关键词搜索仍可查找素材。')}`);
+            setText(bubble, () => `${fallbackReason ? fallbackReason() + '\n' : ''}${t('助手请求失败')}${httpStatus(failureStatus)}`);
             throw error;
         } finally {
             if (!current()) bubble.remove();
@@ -3618,6 +3737,8 @@
         on('btnGc', () => openCleanup());
         on('btnGcRun', () => openCleanup(true));
         on('btnSettings', openSettings);
+        on('nativeMoveStorage', () => changeStorage('move'));
+        on('nativeRollbackStorage', () => changeStorage('rollback'));
         on('clapSearch', async () => {
             clapSearchEnabled = !clapSearchEnabled;
             syncGpuControls();
@@ -3625,6 +3746,11 @@
         });
         on('nativeGpuPause', async () => {
             await desktop.gpu.request('pause', { paused: !gpuStatus?.paused });
+            await refreshGpuStatus();
+        });
+        on('nativeGpuRebuild', async () => {
+            if (!state.library || !await confirm(t('重建当前音效库的 CLAP 索引？'))) return;
+            await desktop.gpu.request('rebuild', { project_id: state.library.id });
             await refreshGpuStatus();
         });
         on('nativeGpuMcpSave', async () => {
@@ -3686,6 +3812,16 @@
         on('btnPlay', togglePlay);
         on('btnStop', () => { previewRevision++; stop(true); });
         on('btnLoop', () => { state.loop = !state.loop; $('btnLoop').classList.toggle('loop-on', state.loop); });
+        const syncAutoplay = () => {
+            $('btnAutoplay').setAttribute('aria-pressed', String(autoplay));
+            $('btnAutoplay').classList.toggle('loop-on', autoplay);
+        };
+        syncAutoplay();
+        on('btnAutoplay', () => {
+            autoplay = !autoplay;
+            localStorage.setItem('soundbot_autoplay', String(autoplay));
+            syncAutoplay();
+        });
         const step = direction => {
             if (state.dockEditing) return timeline()?.stepDock(direction);
             if (!isLibrary()) return timeline()?.step(direction);
@@ -3707,6 +3843,19 @@
         for (const tab of document.querySelectorAll('.insp-tab')) on(tab.id, () => showInspector(tab.id));
         on('aiSend', askAssistant);
         $('aiInput').onkeydown = event => { if (event.key === 'Enter' && !event.isComposing) attempt(askAssistant); };
+        document.addEventListener('keydown', event => {
+            if (!isLibrary() || state.dockEditing || event.defaultPrevented || event.isComposing ||
+                event.ctrlKey || event.altKey || event.metaKey || event.shiftKey ||
+                event.target?.closest?.('input, textarea, select, button, a, [contenteditable="true"]') ||
+                document.querySelector('dialog[open], .overlay.show, .dropdown.show')) return;
+            if (['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) {
+                event.preventDefault();
+                attempt(() => moveLibrarySelection(event.key));
+            } else if (state.selected && ['ArrowLeft', 'ArrowRight', 'Enter'].includes(event.key)) {
+                event.preventDefault();
+                seekLibrary(event.key);
+            }
+        });
         document.addEventListener('keydown', event => {
             if (event.code !== 'Space' || event.isComposing) return;
             const target = event.target;
@@ -3768,6 +3917,7 @@
         window.addEventListener('beforeunload', () => {
             clearInterval(meterTimer);
             clearInterval(gpuTimer);
+            clearTimeout(keyboardPlayback);
             clearRowPool();
             clearArtCache();
             waveform.invalidate($('wave'));

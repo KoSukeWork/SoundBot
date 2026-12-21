@@ -971,8 +971,8 @@ def check_live_assistant(request, header):
     calls = []
 
     class Provider(BaseHTTPRequestHandler):
-        def send_fixture(self, kind, value):
-            self.send_response(200)
+        def send_fixture(self, kind, value, status=200):
+            self.send_response(status)
             self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(value)))
             self.end_headers()
@@ -985,7 +985,14 @@ def check_live_assistant(request, header):
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             calls.append((self.path, self.headers.get("Authorization"), body["stream"]))
-            content = '{"type":"chat"}' if body["max_tokens"] == 256 else "已连通音效助手"
+            message = body["messages"][-1]["content"]
+            if message == "provider failure":
+                self.send_fixture("application/json", b'{"error":"fixture-key secret body"}', 429)
+                return
+            if message == "invalid intent":
+                content = '{"type":"search","keywords":[]}'
+            else:
+                content = '{"type":"chat"}' if body["max_tokens"] == 256 else "已连通音效助手"
             event = json.dumps({"choices": [{"delta": {"content": content}}]}, ensure_ascii=False)
             self.send_fixture("text/event-stream", f"data: {event}\n\ndata: [DONE]\n\n".encode("utf-8"))
 
@@ -1012,10 +1019,22 @@ def check_live_assistant(request, header):
             assert calls == [("/v1/models", "Bearer fixture-key"),
                              ("/v1/chat/completions", "Bearer fixture-key", True),
                              ("/v1/chat/completions", "Bearer fixture-key", True)]
+            for message, code, status in [
+                ("provider failure", "assistant_unavailable", 429),
+                ("invalid intent", "assistant_invalid_intent", None),
+            ]:
+                with request("ai/chat", header, {"message": message, "project_id": "default",
+                                                 "catalog_view": True}) as response:
+                    stream = response.read().decode("utf-8")
+                assert "fixture-key" not in stream and "secret body" not in stream
+                events = [json.loads(line[6:]) for line in stream.splitlines() if line.startswith("data: {")]
+                assert [event["type"] for event in events] == ["thinking", "warning", "catalog_query"], events
+                assert events[1]["code"] == code and events[1].get("provider_status") == status, events
+                assert events[2]["fallback"] and events[2]["query"] == message, events
         finally:
             provider.shutdown()
             listener.join(timeout=2)
-    print("Rust assistant completed model discovery and streamed-provider chat.")
+    print("Rust assistant completed model discovery, streamed chat, and safe raw-text fallback.")
 
 
 def check_live_audiomesh(request, header, directory, library_asset):
