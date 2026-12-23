@@ -166,6 +166,12 @@ hiddenimports += [
     'models',
     'models.schemas',
 
+    # Uvicorn resolves these namespace modules from configuration strings.
+    'uvicorn.lifespan.on',
+    'uvicorn.loops.auto',
+    'uvicorn.protocols.http.auto',
+    'uvicorn.protocols.websockets.auto',
+
     # Transformers lazily resolves these classes from the local CLAP model.
     'transformers.models.clap',
     'transformers.models.clap.configuration_clap',
