@@ -402,6 +402,22 @@ def check_native_database(executable, root, snapshot, environment, asset, verify
         assert connection.execute("SELECT file_uuid FROM files WHERE file_uuid=?", (asset,)).fetchone()[0] == asset
         assert connection.execute("SELECT value FROM automation_settings WHERE key='enabled'").fetchone()[0] == "false"
     if verify_loopback:
+        fork = root / "fork-storage"
+        legacy_catalog = fork / "db/soundmind.db"
+        legacy_catalog.parent.mkdir(parents=True)
+        legacy_catalog.write_bytes(backup.read_bytes())
+        migrated = root / "fork-first-start"
+        start = subprocess.run([executable, "--native-service"], env={
+            **environment, "SOUNDBOT_USER_DATA_DIR": str(migrated), "SOUNDBOT_DATA_DIR": str(fork),
+            "SOUNDBOT_IPC_TOKEN": "desktop-fixture",
+        }, input="", capture_output=True, text=True, encoding="utf-8", timeout=30, check=True)
+        copy, backup_stage, upgrade, complete, bound = start.stdout.splitlines()
+        assert (copy, backup_stage, upgrade, complete) == (
+            "CATALOG_MIGRATION=copy", "CATALOG_MIGRATION=backup",
+            "CATALOG_MIGRATION=upgrade", "CATALOG_MIGRATION=complete",
+        ), start.stdout
+        assert bound.startswith("BOUND_PORT="), start.stdout
+        assert legacy_catalog.read_bytes() == backup.read_bytes()
         loopback(executable, {**environment, "SOUNDBOT_USER_DATA_DIR": str(upgraded)}, asset, native=True)
     for version in range(2, 8):
         legacy_profile = root / f"native-upgrade-v{version}"

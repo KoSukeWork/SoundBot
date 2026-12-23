@@ -666,26 +666,53 @@ async function startBackend() {
     // port before starting Uvicorn. Treat that handshake as authoritative so
     // a process racing for the Electron-probed port cannot split the app.
     let resolvePortHandshake;
+    let handshakeTimer;
     let portHandshakeSettled = false;
     let stdoutHandshakeBuffer = '';
     const portHandshake = new Promise((resolve) => {
       resolvePortHandshake = (value) => {
         if (portHandshakeSettled) return;
+        clearTimeout(handshakeTimer);
         portHandshakeSettled = true;
         resolve(value);
       };
     });
+    const armHandshakeTimeout = () => {
+      clearTimeout(handshakeTimer);
+      handshakeTimer = setTimeout(() => resolvePortHandshake('timeout'), 90000);
+    };
+    armHandshakeTimeout();
+
+    const migrationLabels = {
+      copy: '正在复制原有目录数据库…',
+      backup: '正在校验并准备回滚备份…',
+      upgrade: '正在升级目录与搜索索引…'
+    };
 
     // 日志处理
     child.stdout.on('data', (data) => {
       const rawText = data.toString();
       const text = rawText.trim();
       if (text) console.log(`[Backend] ${text}`);
-      stdoutHandshakeBuffer = `${stdoutHandshakeBuffer}${rawText}`;
+      if (portHandshakeSettled) return;
+      const stdout = stdoutHandshakeBuffer + rawText;
+      // Migration can take several minutes on large catalogs. Keep the
+      // port deadline for normal startup and resume it after the migration.
+      if (rustNative) {
+        for (const phase of stdout.matchAll(/(?:^|\r?\n)CATALOG_MIGRATION=(copy|backup|upgrade|complete)(?=\r?\n)/g)) {
+          if (phase[1] === 'complete') {
+            armHandshakeTimeout();
+            updateSplashStatus(t('正在启动后端服务…'), t('打开本地音效库'));
+          } else {
+            clearTimeout(handshakeTimer);
+            updateSplashStatus(t('正在升级音效库…'), t(migrationLabels[phase[1]]));
+          }
+        }
+      }
       const match = rustPreview || rustNative
-        ? stdoutHandshakeBuffer.match(/(?:^|\r?\n)BOUND_PORT=(\d{1,5})\r?\n/)
-        : stdoutHandshakeBuffer.match(/BOUND_PORT=(\d{1,5})\r?\n/);
-      if (match && !portHandshakeSettled) {
+        ? stdout.match(/(?:^|\r?\n)BOUND_PORT=(\d{1,5})\r?\n/)
+        : stdout.match(/BOUND_PORT=(\d{1,5})\r?\n/);
+      if (match) {
         try {
           updateBackendEndpoint(Number(match[1]));
           console.log(`[Backend] Confirmed bound port ${backendPort}`);
@@ -695,7 +722,7 @@ async function startBackend() {
           resolvePortHandshake(null);
         }
       }
-      stdoutHandshakeBuffer = stdoutHandshakeBuffer.slice(-4096);
+      stdoutHandshakeBuffer = stdout.slice(stdout.lastIndexOf('\n') + 1).slice(-4096);
     });
 
     child.stderr.on('data', (data) => {
@@ -721,19 +748,13 @@ async function startBackend() {
       clearProcess();
     });
 
-    let handshakeTimer;
-    const announcedPort = await Promise.race([
-      portHandshake,
-      new Promise((resolve) => {
-        handshakeTimer = setTimeout(() => resolve(null), 90000);
-      })
-    ]);
-    clearTimeout(handshakeTimer);
-    if (!announcedPort) {
+    const announcedPort = await portHandshake;
+    if (announcedPort === 'timeout') {
       console.error('[Backend] ✗ Port handshake timeout');
-      if (backendProcess && backendProcess.exitCode === null) backendProcess.kill();
+      if (backendProcess === child && child.exitCode === null) child.kill();
       return { success: false, error: '后端端口握手失败' };
     }
+    if (!announcedPort) return { success: false, error: '后端在就绪前退出' };
 
     const health = await waitForBackendHealth(120000);
     if (health.success) {

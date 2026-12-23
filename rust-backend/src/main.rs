@@ -85,7 +85,7 @@ fn main() -> Result<()> {
             }
             "--native-service" if arguments.len() == 1 => {
                 let token = env::var("SOUNDBOT_IPC_TOKEN").context("Missing desktop token")?;
-                let library = library::Library::open(&required_path("SOUNDBOT_USER_DATA_DIR")?)?;
+                let library = open_native_library()?;
                 return runtime()?.block_on(serve(Server::new_native(library, token)?));
             }
             "--worker-pcm" if arguments.len() == 6 => {
@@ -194,6 +194,19 @@ fn required_path(name: &str) -> Result<PathBuf> {
     env::var_os(name)
         .map(PathBuf::from)
         .with_context(|| format!("Set {name}"))
+}
+
+fn open_native_library() -> Result<library::Library> {
+    let profile = required_path("SOUNDBOT_USER_DATA_DIR")?;
+    let mut migrating = false;
+    let library = library::Library::open_with_migration_progress(&profile, |phase| {
+        migrating = true;
+        println!("CATALOG_MIGRATION={phase}");
+    })?;
+    if migrating {
+        println!("CATALOG_MIGRATION=complete");
+    }
+    Ok(library)
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime> {

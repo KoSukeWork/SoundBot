@@ -99,6 +99,13 @@ const JOB_JSON: &str = "json_object('id',j.id,'project_id',j.project_id,'kind',j
 
 impl Library {
     pub fn open(data: &Path) -> Result<Self> {
+        Self::open_with_migration_progress(data, |_| {})
+    }
+
+    pub(crate) fn open_with_migration_progress(
+        data: &Path,
+        mut progress: impl FnMut(&'static str),
+    ) -> Result<Self> {
         ensure!(
             data.is_absolute(),
             "Expected an absolute SoundBot data directory"
@@ -129,7 +136,7 @@ impl Library {
         let instance_lock = Arc::new(ProfileLock(lock));
         let database = directory.join("soundbot.db");
         if !database.try_exists()? {
-            import_fork_catalog(data, &database)
+            import_fork_catalog(data, &database, &mut progress)
                 .context("Importing the existing SoundBot catalog")?;
         }
         let library = Self {
@@ -139,7 +146,7 @@ impl Library {
             _instance_lock: instance_lock,
         };
         let db = library.connect()?;
-        library.initialize(&db)?;
+        library.initialize(&db, &mut progress)?;
         Ok(library)
     }
 
@@ -159,13 +166,14 @@ impl Library {
         Connection::open_writer(&self.database)
     }
 
-    fn initialize(&self, db: &Connection) -> Result<()> {
+    fn initialize(&self, db: &Connection, progress: &mut impl FnMut(&'static str)) -> Result<()> {
         let version = library_version(db)?;
         ensure!(
             version.is_none() || matches!(version, Some(0..=9)),
             "Unsupported SoundBot schema: {version:?}"
         );
         if let Some(old @ 0..=8) = version {
+            progress("backup");
             let snapshot = self
                 .database
                 .with_file_name(format!("soundbot.db.pre-v{old}-to-v9.bak"));
@@ -182,6 +190,7 @@ impl Library {
             } else {
                 verify_snapshot(&snapshot, old)?;
             }
+            progress("upgrade");
         }
         db.query("PRAGMA journal_mode=WAL", &[])?;
         db.transaction(|| {
@@ -739,7 +748,11 @@ fn verify_snapshot(path: &Path, version: i64) -> Result<()> {
     Ok(())
 }
 
-fn import_fork_catalog(profile: &Path, database: &Path) -> Result<()> {
+fn import_fork_catalog(
+    profile: &Path,
+    database: &Path,
+    progress: &mut impl FnMut(&'static str),
+) -> Result<()> {
     let settings = profile.join("user_config.json");
     let configured = match std::env::var_os("SOUNDBOT_DATA_DIR").filter(|path| !path.is_empty()) {
         Some(path) => Some(PathBuf::from(path)),
@@ -768,6 +781,7 @@ fn import_fork_catalog(profile: &Path, database: &Path) -> Result<()> {
         return Ok(());
     }
 
+    progress("copy");
     let staging = database.with_extension(format!("import-{}", id()));
     let result = (|| {
         Connection::snapshot_file(&legacy, &staging)?;
