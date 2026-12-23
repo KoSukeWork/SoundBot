@@ -6,7 +6,7 @@ Release history for SoundBot. Download current Windows and macOS installers from
 
 ### Added / 新增
 
-- The optional Windows CUDA worker indexes the Rust catalog with resumable CLAP audio and text vectors. The desktop can switch to hybrid search and run the fork's Streamable HTTP MCP tools against the same library. / Windows CUDA 版在同一个 Rust 音效库中保留可续跑的 CLAP 音频和文本索引，支持混合检索及 fork 的 Streamable HTTP MCP 工具。
+- The optional Windows CUDA worker indexes the Rust catalog with resumable CLAP audio and text vectors and supports hybrid search. MCP uses the installed Rust backend's authorized STDIO interface. / Windows CUDA 版在同一个 Rust 音效库中保留可续跑的 CLAP 音频和文本索引，支持混合检索。MCP 通过安装版 Rust 后端的授权 STDIO 接口接入。
 
 ### Fixed / 修复
 

@@ -1,7 +1,6 @@
-"""Exercise the native catalog, CUDA worker and HTTP MCP in a disposable profile."""
+"""Exercise the native catalog and CUDA worker in a disposable profile."""
 from array import array
 import argparse
-import asyncio
 from contextlib import closing, contextmanager
 import json
 import math
@@ -19,8 +18,6 @@ from time import monotonic, sleep
 import wave
 
 import httpx
-from mcp import ClientSession
-from mcp.client.streamable_http import streamable_http_client
 
 GPU_SOURCE = Path(__file__).resolve().parents[1] / "backend" / "worker_entry.py"
 TOKEN = "isolated-native-gpu-check"
@@ -88,26 +85,6 @@ def fixture(root):
     return paths
 
 
-@contextmanager
-def mcp_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    yield port
-
-
-async def tools(port, commands):
-    results = []
-    async with streamable_http_client(f"http://127.0.0.1:{port}/mcp") as (reader, writer, _):
-        async with ClientSession(reader, writer) as session:
-            await session.initialize()
-            for name, options in commands:
-                reply = await session.call_tool(name, options)
-                assert not reply.isError, reply
-                results.append(reply.structuredContent or json.loads(reply.content[0].text))
-    return results
-
-
 def artifacts(profile):
     with closing(sqlite3.connect(profile / "db/soundbot.db")) as db:
         return {(asset, kind): (state, updated) for asset, kind, state, updated in db.execute("""
@@ -125,6 +102,13 @@ def manifests(folder):
 
 def check(native, gpu, temp):
     profile = temp / "profile"
+    profile.mkdir()
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        legacy_port = listener.getsockname()[1]
+    (profile / "mcp.json").write_text(json.dumps({
+        "http_enabled": True, "port": legacy_port, "stdio_enabled": True
+    }), encoding="utf-8")
     source = temp / "external-indices"
     source.mkdir()
     logs = temp / "logs"
@@ -142,21 +126,23 @@ def check(native, gpu, temp):
         return json.loads(reply.stdout)
 
     gpu_command = [*gpu, "--native-gpu"]
+    old_cli = run([*gpu, "--mcp"], env=env, capture_output=True, timeout=10)
+    assert old_cli.returncode != 0 and not old_cli.stdout, old_cli
     paths = fixture(temp)
     with service([native, "--native-service"], env, logs / "native.log") as (rust, native_port):
         env["SOUNDBOT_NATIVE_BACKEND_PORT"] = str(native_port)
-        with mcp_port() as http_port, service(gpu_command, env, logs / "gpu.log") as (worker, _):
+        with service(gpu_command, env, logs / "gpu.log") as (worker, _):
             def status():
                 return request(worker, "GET", "/status", params={"project_id": "default"})
             try:
                 until(lambda: status()["model_loaded"])
                 result = status()
                 assert result["device"].startswith("cuda"), result
+                with socket.socket() as probe:
+                    assert probe.connect_ex(("127.0.0.1", legacy_port)) != 0
                 request(worker, "POST", "/pause", json={"paused": True})
-                request(worker, "POST", "/mcp", json={"http_enabled": True, "port": http_port,
-                                                      "stdio_enabled": True})
-                [imported] = asyncio.run(tools(http_port, [("import_sounds", {
-                    "project_id": "default", "file_paths": paths})]))
+                assert worker.post("/mcp", json={}).status_code == 404
+                imported = request(rust, "POST", "/api/v1/projects/default/imports", json={"file_paths": paths})
                 job_id = imported["job_id"]
                 until(lambda: request(rust, "GET", f"/api/v1/jobs/{job_id}")["state"] == "completed")
                 assert len(artifacts(profile)) == 2 * len(paths)
@@ -170,15 +156,13 @@ def check(native, gpu, temp):
                     "query": "sine tone", "project_id": "default", "threshold": 0, "page_size": 6
                 })
                 assert asset in {row["id"] for row in gpu_result["files"]}, gpu_result
-                [tagged, exported, found] = asyncio.run(tools(http_port, [
-                    ("update_sound_tags", {"project_id": "default", "file_id": asset,
-                                           "tags": ["共享目录"], "mode": "replace"}),
-                    ("export_clip", {"project_id": "default", "file_id": asset, "start": 0, "end": .25}),
-                    ("search_sounds", {"project_id": "default", "query": "共享目录", "mode": "keyword"}),
-                ]))
+                update_path = "/api/v1/projects/default/catalog/update"
+                tagged = request(rust, "POST", update_path, json={
+                    "ids": [asset], "action": "replace_tags", "value": ["共享目录"]
+                })
                 assert tagged["updated"] == 1, tagged
-                assert Path(exported["output_path"]).is_file()
-                assert found["results"][0]["file_id"] == asset, found
+                found = request(rust, "GET", "/api/v1/projects/default/catalog", params={"q": "共享目录"})
+                assert found["files"][0]["id"] == asset, found
                 until(lambda: {v[0] for v in artifacts(profile).values()} == {"ready"})
                 query = {"query": "sine tone", "project_id": "default", "threshold": 0, "page_size": 1}
                 folder = str(Path(paths[2]).parent)
@@ -239,9 +223,9 @@ def check(native, gpu, temp):
                 finally:
                     held.rename(unavailable)
                 # A manual rebuild failure must not block later automatic work.
-                [retagged] = asyncio.run(tools(http_port, [("update_sound_tags", {
-                    "project_id": "default", "file_id": asset, "tags": ["共享目录", "重建后续跑"], "mode": "replace"
-                })]))
+                retagged = request(rust, "POST", update_path, json={
+                    "ids": [asset], "action": "replace_tags", "value": ["共享目录", "重建后续跑"]
+                })
                 assert retagged["updated"] == 1
                 until(lambda: (job := status()["job"]) and job["kind"] == "index_auto_native_catalog"
                       and job["state"] == "completed")
@@ -261,7 +245,7 @@ def check(native, gpu, temp):
             until(lambda: {v[0] for v in artifacts(profile).values()} == {"ready"})
             after = artifacts(profile)
             assert {key for key in before if before[key] != after[key]} == interrupted
-            assert request(worker, "GET", "/status")["mcp"]["running"]
+            assert worker.post("/mcp", json={}).status_code == 404
             assert manifests(profile) == published
     moved = switch("--to", str(destination))
     target = Path(moved["catalog"])
@@ -292,7 +276,7 @@ def check(native, gpu, temp):
             until(lambda: request(worker, "GET", "/status")["model_loaded"])
             assert request(worker, "POST", "/search", json={**query, "scope": folder_scope})["total"] == 2
     print(json.dumps({"wavs": len(paths), "device": result["device"], "keyword_and_clap": True,
-                      "mcp_import_tag_search_export": True, "restored": len(interrupted),
+                      "legacy_mcp_removed": True, "restored": len(interrupted),
                       "unchanged_artifacts": len(before) - len(interrupted),
                       "scoped_pagination": True, "rebuild": True, "storage_round_trip": True}))
 

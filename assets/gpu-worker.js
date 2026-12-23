@@ -106,7 +106,7 @@ function createGpuWorker({ packaged, resources, appRoot, token, profile }) {
     if (action === 'status' && !port) {
       return { available: configured(), loading: Boolean(child) && !failure, error: failure };
     }
-    const routes = { status: '/status', search: '/search', pause: '/pause', rebuild: '/rebuild', mcp: '/mcp' };
+    const routes = { status: '/status', search: '/search', pause: '/pause', rebuild: '/rebuild' };
     if (!Object.hasOwn(routes, action) || !port) throw new Error('GPU 后端未就绪');
     const url = new URL(routes[action], 'http://127.0.0.1:' + port);
     if (action === 'status' && payload?.project_id) url.searchParams.set('project_id', payload.project_id);

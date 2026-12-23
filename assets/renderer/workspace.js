@@ -3197,9 +3197,7 @@
         }
         if (category === 'vst') await fx()?.settings();
         if (category === 'library') await Promise.all([renderLibrarySettings(), refreshStorageSettings()]);
-        if (category === 'library' || category === 'automation') {
-            await refreshGpuStatus({ fillForm: true });
-        }
+        if (category === 'library') await refreshGpuStatus();
         if (category === 'ai') {
             settingsAssistantLoad ??= desktop.aiConfig.get().then(settings => {
                 aiSettings = settings;
@@ -3300,16 +3298,14 @@
         chip.classList.toggle('on', clapSearchEnabled);
     }
 
-    async function refreshGpuStatus({ fillForm = false } = {}) {
+    async function refreshGpuStatus() {
         if (!desktop.gpu) return;
         const priorKey = catalogKey();
-        const hadMcpStatus = Boolean(gpuStatus?.mcp);
         const showIndex = $('ovSettings').classList.contains('show')
             && !$('settings-library').classList.contains('hidden');
         gpuStatus = await desktop.gpu.request('status', showIndex ? { project_id: state.library?.id } : {});
         syncGpuControls();
         $('nativeGpuIndexSettings').classList.toggle('hidden', !gpuStatus.available);
-        $('nativeGpuMcpSettings').classList.toggle('hidden', !gpuStatus.available);
         $('nativeGpuPause').disabled = !gpuStatus.model_loaded;
         $('nativeGpuRebuild').disabled = !gpuStatus.model_loaded || !state.library
             || ['pending', 'running'].includes(gpuStatus.job?.state);
@@ -3325,15 +3321,6 @@
                 device: gpuStatus.device, ready: count.ready, pending: count.pending + count.stale + count.processing,
                 failed: count.failed
             }) : gpuStatus.device || '');
-        $('nativeGpuMcpSave').disabled = !gpuStatus.mcp;
-        if (gpuStatus.mcp) {
-            if (fillForm || !hadMcpStatus) {
-                $('nativeGpuMcpEnabled').checked = gpuStatus.mcp.http_enabled;
-                $('nativeGpuMcpPort').value = gpuStatus.mcp.port;
-            }
-            $('nativeGpuMcpUrl').textContent = gpuStatus.mcp.running
-                ? `http://127.0.0.1:${gpuStatus.mcp.port}/mcp` : '';
-        }
         if (priorKey !== catalogKey()) await loadItems(true);
     }
 
@@ -3752,15 +3739,6 @@
             if (!state.library || !await confirm(t('重建当前音效库的 CLAP 索引？'))) return;
             await desktop.gpu.request('rebuild', { project_id: state.library.id });
             await refreshGpuStatus();
-        });
-        on('nativeGpuMcpSave', async () => {
-            const port = $('nativeGpuMcpPort');
-            if (!port.reportValidity()) return;
-            await desktop.gpu.request('mcp', {
-                http_enabled: $('nativeGpuMcpEnabled').checked, port: port.valueAsNumber,
-                stdio_enabled: gpuStatus.mcp.stdio_enabled
-            });
-            await refreshGpuStatus({ fillForm: true });
         });
         for (const item of document.querySelectorAll('[data-settings]')) {
             item.onclick = () => attempt(() => showSettingsPage(item.dataset.settings));

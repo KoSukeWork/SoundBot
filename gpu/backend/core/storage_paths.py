@@ -98,7 +98,7 @@ def require_backend_offline():
             commands.append((int(pid), name, command))
     for pid, name, command in commands:
         name, command = name.lower(), command.lower().replace('\\', '/')
-        if pid == os.getpid() or '--storage-tool' in command or command.endswith((' --mcp', ' "--mcp"')):
+        if pid == os.getpid() or '--storage-tool' in command:
             continue
         if 'soundbot-backend' in name or ('python' in name and
                 ('backend/main.py' in command or ('soundbot' in command and 'main.py' in command))):

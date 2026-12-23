@@ -8,7 +8,7 @@ a message that says what is missing rather than a bare DLL load failure.
 import os
 import sys
 
-if sys.argv[1:2] not in (["--mcp"], ["--native-storage"]):
+if sys.argv[1:] == ["--native-gpu"]:
     _directory = os.environ.get("SOUNDBOT_CUDA_DIR", "").strip()
     if not _directory or not os.path.isfile(os.path.join(_directory, "torch_cuda.dll")):
         print(

@@ -12,12 +12,12 @@ import socket
 import sqlite3
 import threading
 
+import httpx
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel
 
 import config
 from core import database
-from core.mcp_service import MCPService, MCPSettings
 from core.storage_paths import directory_lock, native_storage_paths
 from models.schemas import SearchRequest
 
@@ -218,7 +218,7 @@ class NativeCatalog(database.DatabaseManager):
         return [by_id[file_id] for file_id in ids if file_id in by_id]
 
 
-def create_app(backend, port):
+def create_app(backend):
     profile = config.get_user_data_dir()
     token = os.environ["SOUNDBOT_IPC_TOKEN"]
     catalog, vectors = native_storage_paths(profile)
@@ -226,11 +226,6 @@ def create_app(backend, port):
     state = {"loading": True, "paused": False, "error": None, "embedder": None}
     stopping = asyncio.Event()
     model = None
-
-    async def search(query):
-        if not state["embedder"]:
-            raise HTTPException(503, state["error"] or "CLAP 正在加载")
-        return await backend.search_audio(query)
 
     async def index():
         from core.embedder import get_embedder
@@ -281,23 +276,16 @@ def create_app(backend, port):
     @asynccontextmanager
     async def lifespan(_app):
         nonlocal model
-        import soundbot_mcp
 
         with directory_lock(vectors):
             model = NativeCatalog(str(path))
             database._db_manager = model
-            soundbot_mcp.native_search = search
-            soundbot_mcp.native_export = backend.export_clip_with_fade
-            mcp = MCPService(port)
-            _app.state.mcp = mcp
-            await mcp.start()
             indexing = asyncio.create_task(index())
             try:
                 yield
             finally:
                 backend._shutting_down = True
                 stopping.set()
-                await mcp.stop()
                 await indexing
                 await asyncio.gather(
                     *(work["task"] for work in list(backend._automatic_index_tasks.values())),
@@ -316,31 +304,40 @@ def create_app(backend, port):
         return await call_next(request)
 
     @app.get("/status")
-    async def status(request: Request, project_id: str | None = None):
+    async def status(project_id: str | None = None):
         embedder = state["embedder"]
         return {
             "available": True, "model_loaded": embedder is not None, "loading": state["loading"],
             "device": str(embedder.device) if embedder else None, "error": state["error"],
-            "paused": state["paused"], "mcp": request.app.state.mcp.status(),
+            "paused": state["paused"],
             "artifacts": model.get_artifact_counts(project_id) if project_id else None,
             "job": model.get_index_job(project_id) if project_id else None,
         }
 
     @app.post("/search")
     async def search_catalog(query: CatalogSearch):
+        if not state["embedder"]:
+            raise HTTPException(503, state["error"] or "CLAP 正在加载")
         scope = query.scope.model_dump(exclude_defaults=True) if query.scope else {}
         if scope:
-            from soundbot_mcp import _native_request, _project_route
-
-            if not state["embedder"]:
-                raise HTTPException(503, state["error"] or "CLAP 正在加载")
-            ids = (await _native_request(int(os.environ["SOUNDBOT_NATIVE_BACKEND_PORT"]), "POST",
-                                        _project_route(query.project_id) + "/catalog/scope", scope))["ids"]
+            if not database.is_safe_project_id(query.project_id):
+                raise HTTPException(400, "无效的音效库 ID")
+            native_port = int(os.environ["SOUNDBOT_NATIVE_BACKEND_PORT"])
+            url = f"http://127.0.0.1:{native_port}/api/v1/projects/{query.project_id}/catalog/scope"
+            try:
+                async with httpx.AsyncClient(trust_env=False, timeout=45) as client:
+                    response = await client.post(url, json=scope, headers={"x-soundbot-ipc": token})
+                    response.raise_for_status()
+                    ids = response.json()["ids"]
+            except httpx.HTTPStatusError as exc:
+                raise HTTPException(exc.response.status_code, "无法读取音效库筛选范围") from exc
+            except (httpx.RequestError, KeyError, ValueError) as exc:
+                raise HTTPException(503, "无法读取音效库筛选范围") from exc
             if not ids:
                 return {"files": [], "total": 0, "next_cursor": None}
             result = await backend.search_audio_in_scope(query, ids)
         else:
-            result = await search(query)
+            result = await backend.search_audio(query)
         rows = model.search_rows(query.project_id, [item.audio_file.id for item in result.results])
         return {"files": rows, "total": result.total,
                 "next_cursor": query.page + 1 if query.page < result.total_pages else None}
@@ -384,13 +381,6 @@ def create_app(backend, port):
         backend._automatic_index_tasks[project] = {"task": task, "job_id": job_id, "kinds": VECTOR_KINDS}
         return {"job_id": job_id}
 
-    @app.post("/mcp")
-    async def configure_mcp(settings: MCPSettings, request: Request):
-        try:
-            return await request.app.state.mcp.configure(settings)
-        except OSError as exc:
-            raise HTTPException(409, str(exc)) from exc
-
     return app
 
 
@@ -403,7 +393,7 @@ def run(backend):
     with sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-        app = create_app(backend, port)
+        app = create_app(backend)
         server = uvicorn.Server(uvicorn.Config(app, log_level="warning", timeout_graceful_shutdown=15))
         def watch_parent():
             import sys

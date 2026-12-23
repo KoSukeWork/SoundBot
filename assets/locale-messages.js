@@ -21,8 +21,6 @@
     ["CLAP 语义搜索", "CLAP semantic search", "CLAP 語意搜尋", "CLAP セマンティック検索", "Pesquisa semântica CLAP", "Búsqueda semántica CLAP"],
     ["CLAP 语义索引", "CLAP semantic index", "CLAP 語意索引", "CLAP セマンティック索引", "Índice semântico CLAP", "Índice semántico CLAP"],
     ["正在加载 CLAP…", "Loading CLAP…", "正在載入 CLAP…", "CLAP を読み込んでいます…", "Carregando CLAP…", "Cargando CLAP…"],
-    ["启用本机 HTTP MCP", "Enable local HTTP MCP", "啟用本機 HTTP MCP", "ローカル HTTP MCP を有効にする", "Ativar MCP HTTP local", "Activar MCP HTTP local"],
-    ["端口", "Port", "連接埠", "ポート", "Porta", "Puerto"],
     ["{device} · 已索引 {ready} 条 · 待处理 {pending} 条 · 失败 {failed} 条", "{device} · {ready} indexed · {pending} pending · {failed} failed", "{device} · 已索引 {ready} 筆 · 待處理 {pending} 筆 · 失敗 {failed} 筆", "{device} · {ready} 件登録済み · {pending} 件保留中 · {failed} 件失敗", "{device} · {ready} indexados · {pending} pendentes · {failed} falharam", "{device} · {ready} indexados · {pending} pendientes · {failed} fallidos"],
     ["音频预览已过期，请重新生成", "The audio preview expired. Generate it again.", "音訊預覽已過期，請重新產生", "音声プレビューの期限が切れました。再生成してください。", "A prévia de áudio expirou. Gere-a novamente.", "La muestra de audio ha caducado. Vuelve a generarla."],
     ["自动化访问已停用或授权已撤销", "Automation access is disabled or revoked", "自動化存取已停用或授權已撤銷", "オートメーションへのアクセスが無効か、取り消されています", "O acesso de automação foi desativado ou revogado", "El acceso de automatización está desactivado o revocado"],

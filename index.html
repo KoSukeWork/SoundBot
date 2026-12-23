@@ -1373,16 +1373,6 @@ dialog.modal{color:var(--tx1);margin:auto}
             <div id="automationDirectories" class="automation-directories"></div>
             <div class="set-row"><button class="ghost-btn" id="automationAddDirectory">添加导出目录</button><button class="pill-btn" id="automationCreate">授权客户端</button></div>
           </fieldset>
-          <fieldset class="settings-group hidden" id="nativeGpuMcpSettings">
-            <legend>HTTP MCP</legend>
-            <label><input type="checkbox" id="nativeGpuMcpEnabled"> 启用本机 HTTP MCP</label>
-            <div class="set-row">
-              <label for="nativeGpuMcpPort">端口</label>
-              <input id="nativeGpuMcpPort" type="number" min="1024" max="65535" value="43818">
-              <button class="ghost-btn" id="nativeGpuMcpSave">保存</button>
-            </div>
-            <p class="sub" id="nativeGpuMcpUrl" aria-live="polite"></p>
-          </fieldset>
           <fieldset class="settings-group"><legend>已授权客户端</legend><div id="automationClients"></div></fieldset>
           <fieldset class="settings-group"><legend>最近 AI 展示记录</legend><div id="automationReviews"></div></fieldset>
         </section>

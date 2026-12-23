@@ -26,12 +26,8 @@ if __name__ == '__main__':
 if __name__ == '__main__' and '--storage-tool' in sys.argv:
     from core.data_migration import cli as storage_cli
     raise SystemExit(storage_cli(sys.argv[sys.argv.index('--storage-tool') + 1:]))
-if __name__ == '__main__' and sys.argv[1:] == ['--mcp']:
-    # Only the MCP transport may write to stdout. Skip the desktop runtime,
-    # including its storage lock, model loading and index recovery.
-    from soundbot_mcp import create_server
-    create_server().run(transport="stdio")
-    raise SystemExit(0)
+if __name__ == '__main__' and len(sys.argv) > 1:
+    raise SystemExit("Run the standalone backend without arguments or use --storage-tool")
 
 import os
 import re
@@ -85,7 +81,6 @@ import uvicorn
 
 import config
 from models import schemas
-from core.mcp_service import MCPService, MCPSettings
 from core.indexer import (
     get_indexer,
     AudioIndexer,
@@ -352,7 +347,7 @@ async def _application_lifespan(app: FastAPI):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     from core.storage_paths import storage_locks
-    from core.data_migration import PENDING, MOVED, atomic_bytes
+    from core.data_migration import PENDING, MOVED
     user, data = config.get_user_data_dir(), config.get_data_dir()
     with storage_locks(user, data):
         if (user / PENDING).exists():
@@ -360,27 +355,7 @@ async def lifespan(app: FastAPI):
         if (data / MOVED).exists():
             raise RuntimeError('This data directory was migrated; use its new location')
         async with _application_lifespan(app):
-            # Electron and the backend can both choose a different free port.
-            # The userData lock gives this process sole ownership of the hint.
-            hint = user / "backend.port"
-            if _uvicorn_server is not None:
-                try:
-                    atomic_bytes(hint, str(_uvicorn_server.config.port).encode("ascii"))
-                except OSError as exc:
-                    logger.warning(f"无法记录后端端口: {exc}")
-            port = _uvicorn_server.config.port if _uvicorn_server is not None else config.PORT
-            app.state.mcp = MCPService(port)
-            try:
-                if not _startup_paused:
-                    await app.state.mcp.start()
-                yield
-            finally:
-                await app.state.mcp.stop()
-                if _uvicorn_server is not None:
-                    try:
-                        hint.unlink(missing_ok=True)
-                    except OSError as exc:
-                        logger.warning(f"无法清除后端端口记录: {exc}")
+            yield
 
 
 # 创建 FastAPI 应用
@@ -447,28 +422,11 @@ async def storage_shutdown(request: Request, background_tasks: BackgroundTasks):
 async def storage_resume(request: Request):
     global _startup_paused
     _check_control_token(request)
-    if _startup_paused:
-        await request.app.state.mcp.start()
     _startup_paused = False
     _schedule_waveform_reconcile()
     if is_embedder_available():
         _schedule_model_ready_reconcile()
     return {'resumed': True}
-
-
-@app.post('/api/v1/system/mcp')
-async def desktop_mcp(request: Request, settings: MCPSettings | None = None):
-    _check_control_token(request)
-    if _storage_shutdown or _startup_paused:
-        raise HTTPException(status_code=503, detail="Data directory switch in progress")
-    service = request.app.state.mcp
-    if settings is None:
-        return service.status()
-    try:
-        return await service.configure(settings)
-    except OSError as exc:
-        logger.warning(f"MCP 设置失败: {exc}")
-        raise HTTPException(status_code=409, detail="无法保存 MCP 设置，请检查端口占用和目录权限") from exc
 
 
 @app.exception_handler(SoundBotAPIError)

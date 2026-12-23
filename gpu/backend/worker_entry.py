@@ -9,14 +9,10 @@ if __name__ == "__main__":
         from core.native_storage import cli
 
         raise SystemExit(cli(sys.argv[2:]))
-    elif sys.argv[1:] == ["--mcp"]:
-        from soundbot_mcp import create_server
-
-        create_server().run(transport="stdio")
     elif sys.argv[1:] == ["--native-gpu"]:
         import main
         from native_gpu import run
 
         run(main)
     else:
-        raise SystemExit("Expected --native-gpu, --native-storage or --mcp")
+        raise SystemExit("Expected --native-gpu or --native-storage")
